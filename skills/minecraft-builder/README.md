@@ -37,16 +37,29 @@
 
 ## 工具一览
 
-共 23 个，按用途分组：
+共 24 个，按用途分组：
 
 - **入口 / 范围**：`get_context`、`request_bounds`
 - **区域 / 禁建区**：`list_regions`、`create_region`、`update_region`、`focus_region`、`delete_region`、`list_forbidden_zones`、`create_forbidden`、`delete_forbidden`
-- **地形 / 状态**：`read_world`、`read_state`、`get_build_status`
+- **地形 / 状态**：`survey_terrain`、`read_world`、`read_state`、`get_build_status`
 - **建模**：`list_materials`、`place_blocks`、`draw_shape`、`remove_blocks`
 - **校验 / 预览**：`validate_build`、`capture`
 - **版本 / 提交**：`resume`、`list_versions`、`revert`、`submit_build`
 
-**没有任何工具接受 `taskId`**：它们永远作用在"玩家当前手持的那根手杖"上。早期服务端版的那套工具已全部移除，现在是上面这 23 个。
+**没有任何工具接受 `taskId`**：它们永远作用在"玩家当前手持的那根手杖"上。早期服务端版的那套工具已全部移除，现在是上面这 24 个。
+
+### 地形勘测：让建筑与地形结合
+
+`survey_terrain` 一次调用就把选区原始地形压成可规划模型，不必翻几十页原始方块：
+
+- **ASCII 俯瞰地形图**（海拔色带 + 水域 `~` / 岩浆 `!` / 树 `T` / 既有建筑 `#`）、**每列地表高度图** `heightmap`、**覆盖码** `cover`；
+- **起伏与坡度**：`elevation`（min/max/relief/mean/median）、`slope`（flat/gentle/steep/cliff 占比、最大局部落差）；
+- **水域 / 植被 / 既有建筑**：列数、占比、水平范围、平均水面 Y、最大水深；
+- **两条过中心剖面** `sections`，以及 **最大近似平整台地** `platform`（建议基准面 Y、水平范围、挖方/填方估算）与 `advice` 落地建议。
+
+大区域自动按 `step` 降采样（每格代表 step×step），`maxGrid` 上限 96、`detail=compact` 可省 token；
+`columnsAboveRegion > 0` 表示真实地表高于选区顶部，需要抬高根区或先挖方。
+Agent 据此选择分层落地、台阶式地基、嵌岩或悬挑，而不是整片拉平；精确尺寸再用 `read_world` 逐格复核。
 
 ## 配置
 

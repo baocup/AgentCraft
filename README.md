@@ -42,7 +42,7 @@
    {"mcpServers":{"minecraft-builder":{"type":"http","url":"http://127.0.0.1:8765/mcp"}}}
    ```
 
-3. Agent 先调 `get_context` 拿到 `taskId` 与选区，然后建模、拍照、`submit_build` 提交。
+3. Agent 先调 `get_context` 拿到 `taskId` 与选区，再用 `survey_terrain` 读懂选区原始地形（高度图、坡度、水域/植被/既有建筑、可建台地与挖填土方），据此规划建筑如何与地形结合，然后建模、拍照、`submit_build` 提交。
 4. 右键手杖，在「Agent 输出」页可看外部 Agent 的动作日志。
 
 工具清单、坐标规则、形状表达式都在 `skills/minecraft-builder/SKILL.md`，参数 schema 由 MCP 的 `tools/list` 实时返回。
@@ -51,7 +51,7 @@
 
 除了手动导入 `skills/`，外部链路技能还打包成了一个 **DeepSeek Harness（DSH）插件 bundle**，位于 `Agent-plugins/minecraft-builder/`。装一行插件就同时拿到「技能说明 + 客户端 MCP 连接」，不必再分别配技能目录和 MCP server。
 
-- **它做了什么**：`index.js` 从随包的 `skills/minecraft-builder/SKILL.md` 注册技能（名称 / 描述 / 触发时机取自 frontmatter，与游戏项目里的技能保持一致），并把客户端本地 MCP（`http://127.0.0.1:8765/mcp`，Streamable HTTP）贡献给 Harness 的 MCP 管理器。工具随之暴露为 `mcp__minecraft_builder__<tool>`（共 23 个建造工具）。
+- **它做了什么**：`index.js` 从随包的 `skills/minecraft-builder/SKILL.md` 注册技能（名称 / 描述 / 触发时机取自 frontmatter，与游戏项目里的技能保持一致），并把客户端本地 MCP（`http://127.0.0.1:8765/mcp`，Streamable HTTP）贡献给 Harness 的 MCP 管理器。工具随之暴露为 `mcp__minecraft_builder__<tool>`（共 24 个建造工具）。
 - **安装**：Web GUI **Plugins > Add plugin** 选择本地目录（填 `Agent-plugins/minecraft-builder/` 的绝对路径）；插件管理器工具也可用绝对路径安装。列表里显示为 **Minecraft builder**，可按 profile 启用 / 禁用。
 - **连接自愈**：MCP 管理器负责重连——游戏没开时保留技能并持续重试，游戏重启无需重启 Harness。
 - **可选配置**（插件行 `config`，均可省略）：`url`（默认 `http://127.0.0.1:8765/mcp`）、`serverName`（默认 `minecraft_builder`，决定工具命名空间）、`token`（游戏配了 `mcpToken` 时作为 `Authorization: Bearer`）、`headers`、`startupTimeoutMs`（默认 15000）、`toolCallTimeoutMs`（默认 120000）。未显式配置时读环境变量 `MINECRAFT_MCP_URL` / `MINECRAFT_MCP_TOKEN`；token 也可写成 `${credential:MINECRAFT_MCP_TOKEN}` 交给凭据管理器解析。

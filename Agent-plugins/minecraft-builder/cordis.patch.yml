@@ -1,0 +1,3 @@
+- insert:
+    - id: minecraft-builder
+      name: '@local/minecraft-builder'

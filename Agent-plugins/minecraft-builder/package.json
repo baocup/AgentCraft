@@ -1,0 +1,25 @@
+{
+  "name": "@local/minecraft-builder",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minecraft builder skill plus the local MCP connection to a running Minecraft client.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "skills",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

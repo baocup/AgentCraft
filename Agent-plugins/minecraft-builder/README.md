@@ -1,0 +1,78 @@
+# Minecraft builder plugin
+
+Turns the bundled [`minecraft-builder`](./skills/minecraft-builder/SKILL.md) skill folder into a
+DeepSeek Harness bundle: one plugin row registers the skill and contributes the running Minecraft
+client's local MCP server to the harness, so the agent gets both the instructions and the tools
+(`mcp__minecraft_builder__get_context`, `…__draw_shape`, `…__validate_build`, `…__submit_build`, and
+the rest of the 24 builder tools).
+
+## What it adds
+
+- **Skill `minecraft-builder`** — the full instruction body from
+  [`SKILL.md`](./skills/minecraft-builder/SKILL.md), with `examples/` as its resource directory. The
+  catalog copy (name, description, when-to-use) is parsed from that file's frontmatter, so the
+  bundled skill and the game project's skill folder stay identical.
+- **MCP server `minecraft_builder`** — registered with the harness MCP manager on
+  `http://127.0.0.1:8765/mcp` (Streamable HTTP), the endpoint the game client opens on
+  `127.0.0.1:8765`. The manager owns reconnects, so closing the game keeps the skill and retries the
+  connection; restarting the game does not need a harness restart.
+
+## Requirements
+
+- The game client is running with `[mcp] mcpEnabled = true` in `config/agentcraft-common.toml`
+  (`run/config/` in a dev environment), and its log shows
+  `[建造] 本地 MCP 已监听 http://127.0.0.1:8765/mcp`.
+- The player holds the external build wand (`external_build_wand`). Tools act on the task bound to
+  that wand; no tool takes a `taskId`.
+- One client instance per port. With several clients running, give each its own `mcpPort` and point
+  this row's `url` at the one the agent should drive.
+
+## Configuration
+
+The row accepts an optional `config` mapping; every field is optional:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `url` | `http://127.0.0.1:8765/mcp` | Client MCP endpoint |
+| `serverName` | `minecraft_builder` | Tool namespace: `mcp__<serverName>__<tool>` |
+| `token` | unset | Sent as `Authorization: Bearer <token>` when `mcpToken` is configured in the game |
+| `headers` | unset | Extra request headers; merged before the token header |
+| `startupTimeoutMs` | `15000` | Budget for the initial connect and tool sync |
+| `toolCallTimeoutMs` | `120000` | Per-call budget, matching the game's `mcpToolTimeoutSeconds` default |
+
+`MINECRAFT_MCP_URL` and `MINECRAFT_MCP_TOKEN` are read only when the matching config field is absent.
+A token may also be written as the credential template `${credential:MINECRAFT_MCP_TOKEN}`, which
+the MCP manager resolves through the credentials provider.
+
+## Install
+
+The bundle is a local directory. In the Web GUI, **Plugins** > **Add plugin** accepts a local
+directory; the plugin manager tool installs it with the absolute path to this directory. The row
+appears as **Minecraft builder** and can be enabled or disabled per profile.
+
+## Verify
+
+1. `Plugins` lists **Minecraft builder** and the row is enabled.
+2. With the game running, a new session exposes `mcp__minecraft_builder__get_context`; calling it
+   returns the current task, root bounds and focused region.
+3. The session catalog lists the `minecraft-builder` skill, and loading it returns the bundled
+   instructions.
+
+## Files
+
+| Path | Purpose |
+|---|---|
+| `index.js` | Host plugin: skill registration and MCP server contribution |
+| `cordis.patch.yml` | Inserts the plugin row |
+| `skills/minecraft-builder/` | Bundled copy of the skill instructions and examples |
+| `locale/{en,zh}.json` | Plugin Manager title and description |
+| `icon.svg` | Plugin icon |
+
+## Limits
+
+- The skill body is read once at activation; edit `SKILL.md` and reload the plugin to pick up
+  changes.
+- The MCP connection is bound to the client that owns the port. One harness row drives one client
+  instance; add another plugin row for a second instance.
+- Capture images are written by the game under `agentcraft-captures/`; the MCP reply carries paths, not
+  image bytes.

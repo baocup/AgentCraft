@@ -341,13 +341,35 @@ public final class ClientBuildHost {
                             "description":"[x1,y1,z1,x2,y2,z2] 六个绝对坐标"},
                           "reason":{"type":"string","description":"为什么需要这个范围，仅写进日志"}
                         },"required":["bounds"]}"""));
+        array.add(tool("survey_terrain",
+                "一次调用读懂选区原始地形，规划建造前先用它（不要靠 groundSamples 几个点猜地面）。返回："
+                        + "heightmap 每列地表 Y（最高自然地形或既有建筑表面，水/树不计入）、cover 俯瞰覆盖码、"
+                        + "ascii 地形图（海拔色带 + 水域~ / 岩浆! / 树T / 既有建筑#）、elevation 起伏统计、"
+                        + "slope 坡度分布、water/lava/vegetation/structures 分布与范围、sections 两条剖面、"
+                        + "platform 最大近似平整台地（建议基准面 Y、水平范围、挖填土方估算）与 advice 落地建议。"
+                        + "默认读当前聚焦区；root=true 读根区；regionId 读任意已存在区域（无需聚焦）；region 传绝对坐标子范围。"
+                        + "大区域自动按 step 降采样（每格代表 step×step），需要逐格原始方块时再用 read_world。",
+                """
+                        {"type":"object","properties":{
+                          "regionId":{"type":"string"},"root":{"type":"boolean"},
+                          "region":{"type":"array","items":{"type":"integer"},
+                            "description":"可选绝对坐标子范围 [x1,y1,z1,x2,y2,z2]，必须位于根区内"},
+                          "step":{"type":"integer","description":"采样步长，默认按 maxGrid 自动；1=逐列"},
+                          "maxGrid":{"type":"integer","description":"每轴最多采样列数，默认 48，上限 96"},
+                          "tolerance":{"type":"integer","description":"台地平整容差（格），默认 1"},
+                          "detail":{"type":"string","enum":["full","compact"],
+                            "description":"compact 省略数值网格，只留 ASCII 与统计，省 token"},
+                          "scanBudget":{"type":"integer","description":"单次最多读取格数，默认 262144，上限 1048576"}
+                        }}"""));
         array.add(tool("read_world",
-                "分页检测真实地形，建造全程可随时自主调用。默认读取当前聚焦区域；root=true 读取根区；"
-                        + "regionId 可检测任意已存在区域（无需先聚焦）；region 传局部坐标。"
+                "分页读取选区逐格原始非空气方块（绝对坐标 + 方块 id），用于细节核对；"
+                        + "整体地形规划请用 survey_terrain。建造全程可随时自主调用。默认读取当前聚焦区域；root=true 读取根区；"
+                        + "regionId 可检测任意已存在区域（无需先聚焦）；region 传绝对坐标子范围。"
                         + "hasMore=true 时把 nextCursor 原样带入下一次调用，直到扫描完成。单次扫描预算不等于总量上限。",
                 """
                         {"type":"object","properties":{
-                          "region":{"type":"array","items":{"type":"integer"},"description":"可选局部 [x1,y1,z1,x2,y2,z2]"},
+                          "region":{"type":"array","items":{"type":"integer"},
+                            "description":"可选绝对坐标子范围 [x1,y1,z1,x2,y2,z2]"},
                           "regionId":{"type":"string"},"root":{"type":"boolean"},
                           "cursor":{"type":"array","items":{"type":"integer"},"description":"上一响应的 nextCursor [x,y,z]"},
                           "limit":{"type":"integer","description":"最多返回多少非空气方块，默认 4096，上限 8192"},
@@ -403,7 +425,7 @@ public final class ClientBuildHost {
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
         mainQueue.add(() -> dispatch(name, args, future));
         boolean query = switch (name) {
-            case "read_world", "get_build_status", "resume", "list_versions", "revert",
+            case "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
                     "list_regions", "create_region", "update_region", "delete_region", "focus_region",
                     "list_forbidden_zones", "create_forbidden", "delete_forbidden", "request_bounds" -> true;
             default -> false;
@@ -493,7 +515,7 @@ public final class ClientBuildHost {
                 case "get_context" -> future.complete(context());
                 case "request_bounds" -> requestBounds(args, future);
                 case "submit_build" -> submitBuild(args, future);
-                case "read_world", "get_build_status", "resume", "list_versions", "revert",
+                case "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
                         "list_regions", "create_region", "update_region", "delete_region", "focus_region",
                         "list_forbidden_zones", "create_forbidden", "delete_forbidden"
                         -> sendQuery(name, args, future);
@@ -565,6 +587,9 @@ public final class ClientBuildHost {
             if (lowest != Integer.MAX_VALUE) {
                 out.addProperty("groundY", lowest);
             }
+            out.addProperty("terrainHint", "groundSamples 只是几个采样点，不足以据此规划："
+                    + "动工前先调 survey_terrain 拿高度图 / 坡度 / 水域植被 / 可建台地，"
+                    + "再决定建筑如何与地形结合（分层落地、台阶地基、嵌岩或悬挑）");
         } else {
             out.addProperty("hint", "还没有选区：可让玩家左键两次 / GUI 手动输入，"
                     + "或调用 request_bounds 由你设定");

@@ -1919,6 +1919,7 @@ public final class AgentManager {
         try {
             switch (payload.query()) {
                 case "read_world" -> queryReadWorld(sp, m, payload.payload(), out);
+                case "survey_terrain" -> querySurveyTerrain(sp, m, payload.payload(), out);
                 case "get_build_status" -> queryBuildStatus(taskId, out);
                 case "resume" -> queryResume(sp, taskId, payload.payload(), out);
                 case "list_versions" -> queryListVersions(taskId, out);
@@ -2058,6 +2059,48 @@ public final class AgentManager {
         out.addProperty("dimension", level.dimension().location().toString());
         out.add("region", Json.GSON.toJsonTree(box.toArray()));
         out.addProperty("volume", box.volume() == Long.MAX_VALUE ? "overflow" : String.valueOf(box.volume()));
+    }
+
+    /**
+     * 选区原始地形勘测：一次调用返回地表高度图、坡度、水域/植被/既有建筑分布、剖面与可建台地建议，
+     * 让外部 Agent 在规划前真正读懂地形，而不是靠 groundSamples 的几个采样点猜地面。
+     * 区域解析规则与 read_world 一致；逐格原始方块仍走 read_world。
+     */
+    private void querySurveyTerrain(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        Bounds box = memory.activeRegion().bounds();
+        String regionId = Json.str(args, "regionId", "");
+        if (!regionId.isBlank()) {
+            BuildRegion selected = memory.region(regionId);
+            if (selected == null) {
+                out.addProperty("error", "区域不存在：" + regionId);
+                return;
+            }
+            box = selected.bounds();
+        }
+        if (args.has("region")) {
+            try {
+                box = boundsArgument(args, "region");
+            } catch (Exception e) {
+                out.addProperty("error", e.getMessage());
+                return;
+            }
+        } else if (Json.bool(args, "root", false)) {
+            box = memory.bounds;
+        }
+        if (box == null) {
+            out.addProperty("error", "请先选择根建造区");
+            return;
+        }
+        if (memory.bounds == null || !memory.bounds.contains(box)) {
+            out.addProperty("error", "地形勘测范围必须位于根建造区内");
+            return;
+        }
+        if (box.volume() <= 0) {
+            out.addProperty("error", "地形勘测范围不能为空");
+            return;
+        }
+        TerrainSurvey.survey(player.serverLevel(), box, args, out);
     }
 
     private void queryBuildStatus(String taskId, JsonObject out) {
