@@ -287,11 +287,14 @@ public final class ClientBuildHost {
                 "列出根建造区与所有递归细分区（名称、描述、parentId、状态、进度、边界），并返回 activeRegionId。",
                 "{\"type\":\"object\",\"properties\":{}}"));
         array.add(tool("create_region",
-                "在父区域内创建细分区；bounds 必须完整位于父区域。默认聚焦新区域，后续建模只载入它。",
+                "在父区域内创建细分区；bounds 必须完整位于父区域。默认聚焦新区域，后续建模只载入它。"
+                        + "focus=true 会切换聚焦并卸载旧区本地会话：有未提交增量时会被拒绝，"
+                        + "先 submit_build 落盘再建下一区；只想登记区域不切聚焦就传 focus=false。",
                 """
                         {"type":"object","properties":{
                           "parentId":{"type":"string"},"name":{"type":"string"},
                           "description":{"type":"string"},"focus":{"type":"boolean"},
+                          "force":{"type":"boolean","description":"true=明知有未提交增量仍强行切区（会丢弃这些改动）"},
                           "bounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6}
                         },"required":["name","bounds"]}"""));
         array.add(tool("update_region",
@@ -303,11 +306,26 @@ public final class ClientBuildHost {
                           "progress":{"type":"integer"},"bounds":{"type":"array","items":{"type":"integer"}}
                         }}"""));
         array.add(tool("focus_region",
-                "聚焦一个区域并建立独立局部体素会话；不会加载整个根工程。",
-                "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"));
+                "聚焦一个区域并建立独立局部体素会话；不会加载整个根工程。可直接从 A 区切到 B 区，不必先退出。"
+                        + "退出聚焦回根建造区：传 id=\"root\" 或 root=true。"
+                        + "切换会卸载旧区的本地会话：有未提交增量时会被拒绝，正确顺序是"
+                        + "submit_build 落盘 → get_build_status 等到 done → update_region 标 DONE/100 → 再切下一区；"
+                        + "确实要放弃未提交改动才传 force=true。回执带 previousRegionId 与 commitBusy 提示。",
+                """
+                        {"type":"object","properties":{
+                          "id":{"type":"string","description":"目标区域 id；root 表示退出聚焦回根建造区"},
+                          "root":{"type":"boolean","description":"true 等价于 id=root"},
+                          "force":{"type":"boolean","description":"true=明知有未提交增量仍强行切区（会丢弃这些改动）"}
+                        }}"""));
         array.add(tool("delete_region",
-                "删除一个非根区域及其全部后代；不会删除已经放入世界的方块。",
-                "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"));
+                "删除一个非根区域及其全部后代；不会删除已经放入世界的方块。"
+                        + "若删的是当前聚焦区或其祖先，聚焦会回退到父级并卸载本地会话："
+                        + "有未提交增量时会被拒绝，先 submit_build 或传 force=true 放弃。",
+                """
+                        {"type":"object","properties":{
+                          "id":{"type":"string"},
+                          "force":{"type":"boolean","description":"true=明知有未提交增量仍强行删除（会丢弃这些改动）"}
+                        },"required":["id"]}"""));
         array.add(tool("list_forbidden_zones",
                 "列出所有独立禁建区；禁建区可以超出根建造区。",
                 "{\"type\":\"object\",\"properties\":{}}"));
@@ -515,8 +533,14 @@ public final class ClientBuildHost {
                 case "get_context" -> future.complete(context());
                 case "request_bounds" -> requestBounds(args, future);
                 case "submit_build" -> submitBuild(args, future);
+                case "focus_region", "create_region", "delete_region" -> {
+                    // 这三个动作都可能切换聚焦并卸载旧局部会话，未提交的建模不能静默丢掉
+                    if (!focusSwitchBlocked(name, args, future)) {
+                        sendQuery(name, args, future);
+                    }
+                }
                 case "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
-                        "list_regions", "create_region", "update_region", "delete_region", "focus_region",
+                        "list_regions", "update_region",
                         "list_forbidden_zones", "create_forbidden", "delete_forbidden"
                         -> sendQuery(name, args, future);
                 case "validate_build" -> {
@@ -536,6 +560,74 @@ public final class ClientBuildHost {
         } catch (Exception e) {
             future.complete(error(e.getMessage() == null ? e.toString() : e.getMessage()));
         }
+    }
+
+    /**
+     * 切换聚焦会卸载旧的局部体素会话，未提交的建模会静默丢失。与 request_bounds 一致：
+     * 有未提交增量且本次动作确实会改变聚焦时先拒绝，除非显式 force=true 表示放弃这些改动。
+     * 返回 true 表示已拦下并回执，调用方不要再发查询。
+     */
+    private boolean focusSwitchBlocked(String name, JsonObject args, CompletableFuture<JsonObject> future) {
+        if (Json.bool(args, "force", false)) {
+            return false;
+        }
+        HeldItem held = held();
+        if (held == null || held.taskId() == null) {
+            return false;
+        }
+        Session session = sessions.get(held.taskId());
+        if (session == null) {
+            return false;
+        }
+        if (!hasUnsubmitted(session)) {
+            return false;
+        }
+        ClientState state = states.get(held.taskId());
+        String current = state == null ? session.regionId : state.activeRegionId;
+        boolean switches;
+        if ("create_region".equals(name)) {
+            switches = Json.bool(args, "focus", true);
+        } else if ("delete_region".equals(name)) {
+            // 删掉当前聚焦区或它的任一祖先，都会让聚焦回退到父级
+            String target = Json.str(args, "id", current);
+            switches = target.equals(current) || isAncestor(state, target, current);
+        } else {
+            String target = Json.bool(args, "root", false) ? "root" : Json.str(args, "id", current);
+            switches = !target.equals(current);
+        }
+        if (!switches) {
+            return false;
+        }
+        future.complete(error("当前聚焦区还有未提交的建模改动（本地 " + session.world.size()
+                + " 格，上次提交 " + session.blocksAtLastSubmit + " 格）；切换聚焦会卸载本地会话并丢掉这些成果。"
+                + "正确顺序：submit_build 落盘 → get_build_status 等到 done → update_region 标记 DONE/100"
+                + " → 再 focus_region 切下一区。确实要放弃这些改动就传 force=true"));
+        return true;
+    }
+
+    /** ancestor 是否为 regionId 的祖先（沿 parentId 上溯）。 */
+    private boolean isAncestor(ClientState state, String ancestor, String regionId) {
+        if (state == null || ancestor == null || ancestor.isBlank()) {
+            return false;
+        }
+        String cursor = regionId;
+        for (int guard = 0; guard < 256 && cursor != null && !cursor.isBlank(); guard++) {
+            String parent = null;
+            for (ClientState.RegionItem region : state.safeRegions()) {
+                if (region.id.equals(cursor)) {
+                    parent = region.parentId;
+                    break;
+                }
+            }
+            if (parent == null || parent.isBlank()) {
+                return false;
+            }
+            if (parent.equals(ancestor)) {
+                return true;
+            }
+            cursor = parent;
+        }
+        return false;
     }
 
     private JsonObject context() {
@@ -600,6 +692,7 @@ public final class ClientBuildHost {
         out.addProperty("submitCount", session == null ? 0 : session.submitCount);
         out.addProperty("pendingDelta", session == null ? 0
                 : Math.max(0, session.world.size() - session.blocksAtLastSubmit));
+        out.addProperty("pendingChanges", hasUnsubmitted(session));
         out.addProperty("note", "几何编译与渲染都在本地且只针对当前区域；submit_build 只提交相对上次的变化，"
                 + "本地删除会以 minecraft:air 传播，提交后可在当前区域继续加建");
         return out;
@@ -708,6 +801,7 @@ public final class ClientBuildHost {
         session.lastSubmitted.clear();
         session.lastSubmitted.putAll(snapshot);
         session.blocksAtLastSubmit = snapshot.size();
+        session.submittedRevision = session.revision;
         session.submitCount++;
         resumeTotals.remove(taskId);
         JsonObject out = new JsonObject();
@@ -927,6 +1021,18 @@ public final class ClientBuildHost {
         }
     }
 
+    /** 会改动本地体素世界的工具；其余（read_state/capture/validate_build 等）只读。 */
+    private static final Set<String> MUTATING_TOOLS = Set.of("place_blocks", "draw_shape", "remove_blocks");
+
+    /**
+     * 是否有未提交改动。不能只看 world.size() 与上次提交的差：纯删除会让净增量为 0 甚至负数，
+     * 那样切聚焦/改选区就会静默丢掉这些删除。版本号与体积任一不一致都算有改动。
+     */
+    private boolean hasUnsubmitted(Session session) {
+        return session != null && (session.revision != session.submittedRevision
+                || session.world.size() != session.blocksAtLastSubmit);
+    }
+
     private void submitTool(String name, JsonObject args, CompletableFuture<JsonObject> future) {
         HeldItem held = held();
         if (held == null || held.taskId() == null) {
@@ -944,6 +1050,9 @@ public final class ClientBuildHost {
                 ToolExecutor.Outcome outcome = session.executor.execute(
                         new LlmClient.ToolCall("local_" + (++callSeq), name, Json.GSON.toJson(args)));
                 session.collect(outcome);
+                if (MUTATING_TOOLS.contains(name)) {
+                    session.revision++;
+                }
                 JsonElement parsed;
                 try {
                     parsed = Json.GSON.fromJson(outcome.result, JsonElement.class);
@@ -995,13 +1104,11 @@ public final class ClientBuildHost {
                     + " 的范围请求还在等服务端确认，稍后再试"));
             return;
         }
-        // 改选区会移除本地 Session，不能静默丢掉已经建好的东西
+        // 改选区会移除本地 Session，不能静默丢掉已经建好的东西（纯删除也算改动）
         Session existing = sessions.get(held.taskId());
-        int pending = existing == null ? 0
-                : Math.max(0, existing.world.size() - existing.blocksAtLastSubmit);
-        if (pending > 0) {
-            future.complete(error("还有 " + pending
-                    + " 格建模未提交；改选区会重置本地 VoxelWorld，"
+        if (hasUnsubmitted(existing)) {
+            future.complete(error("还有未提交的建模改动（本地 " + existing.world.size()
+                    + " 格，上次提交 " + existing.blocksAtLastSubmit + " 格）；改选区会重置本地 VoxelWorld，"
                     + "请先调用 submit_build 落盘，再调用 request_bounds"));
             return;
         }
@@ -1126,6 +1233,7 @@ public final class ClientBuildHost {
         session.lastSubmitted.clear();
         session.lastSubmitted.putAll(current);
         session.blocksAtLastSubmit = current.size();
+        session.submittedRevision = session.revision;
         session.submitCount++;
         logLine(held.taskId(), "增量提交 " + sent + " 格（新增/修改 " + (total - removed)
                 + "，删除 " + removed + "；" + batches + " 包，约 "
@@ -1252,6 +1360,9 @@ public final class ClientBuildHost {
         final Map<Long, VoxelWorld.Voxel> lastSubmitted = new java.util.HashMap<>();
         int blocksAtLastSubmit;
         int submitCount;
+        /** 本地改动版本号：只删方块时净增量可能为 0，靠它才能识别「有未提交改动」。 */
+        int revision;
+        int submittedRevision;
 
         Session(String taskId, String regionId, Bounds bounds, ClientState state) {
             this.taskId = taskId;

@@ -51,7 +51,7 @@ url = "http://127.0.0.1:8765/mcp"
 
 1. **所有工具都没有 `taskId` 参数。** 工具永远作用在玩家当前手持的外部建造手杖绑定的任务上。玩家放下手杖或换手持物，调用会报错。需要换任务就让玩家换手杖。
 2. **坐标是绝对世界整数坐标**，与 `get_context` / `read_state` / `survey_terrain` / `read_world` 返回一致。不要用相对坐标，也不要按“建筑中心”猜。
-3. **先聚焦，再建模。** 超大工程必须拆成细分区；每次只在一个区域里建模、校验、提交。跨区混写会被服务端拒绝。
+3. **先聚焦，再建模；先提交，再切区。** 超大工程必须拆成细分区；每次只在一个区域里建模、校验、提交。跨区混写会被服务端拒绝。**切换聚焦会卸载旧区的本地会话**，未提交的建模会丢失，所以有未提交增量时 `focus_region / create_region(focus=true) / delete_region` 会被拒绝——必须先 `submit_build`。
 4. **本地世界只装当前区域的方块。** 客户端不会自动把世界里已有建筑读进来；需要已有成果时先 `resume`（按区域分页恢复）。`resume` 优先读 `submit_build` 归档的方块图，无归档时回退扫描真实世界。
 5. **建模只在客户端，`submit_build` 才是放进世界。** 每轮工具回执带 `localOnly:true`。提交只发增量变化，本地会话保留，可继续加建。
 6. **地形不要猜，先勘测再规划。** `get_context` 的 `groundY / groundSamples` 只是几个采样点，不足以规划。动工前必须 `survey_terrain` 读懂选区原始地形（高度图、坡度、水域/植被/既有建筑、可建台地与挖填土方），据此决定建筑如何与地形结合；需要逐格原始方块时再用 `read_world`。
@@ -91,7 +91,8 @@ url = "http://127.0.0.1:8765/mcp"
 6. **分段提交与进度**
    - 校验通过后立刻 `submit_build`，不要攒到最后。
    - `get_build_status` 确认 `done / written / pendingWrites`。
-   - `update_region` 更新 `status / progress`；完成一个区域再聚焦下一个。
+   - `update_region` 更新 `status / progress`。
+   - **建完一区再切下一区**，顺序不能颠倒：`submit_build` → `get_build_status` 等到 `done=true` → `update_region` 标 `DONE/100` → `focus_region` 切下一区（或 `root=true` 先退出聚焦）。详见「区域推进」。
 7. **断点续建**
    - 客户端重启后本地体素丢失。重新手持手杖，`focus_region` 到目标区域，再 `resume` 分页恢复，然后继续加建。
 
@@ -104,7 +105,7 @@ url = "http://127.0.0.1:8765/mcp"
 | `list_regions` | 列出根区与所有递归细分区，返回 `activeRegionId` |
 | `create_region` | 在父区域内创建细分区；`bounds` 必须完整位于父区域 |
 | `update_region` | 更新名称、描述、状态、进度；也可调整非根区域边界 |
-| `focus_region` | 聚焦区域并建立独立局部体素会话 |
+| `focus_region` | 聚焦区域并建立独立局部体素会话；可直接 A→B 切换，`id="root"` 或 `root=true` 退出聚焦回根区；有未提交增量时拒绝，`force=true` 才强行切 |
 | `delete_region` | 删除非根区域及后代；不删除已放入世界的方块 |
 | `list_forbidden_zones` | 列出所有禁建区 |
 | `create_forbidden` | 创建禁建区；可超出根区 |
@@ -125,6 +126,34 @@ url = "http://127.0.0.1:8765/mcp"
 | `submit_build` | 只提交相对上次的变化，可选 `summary` |
 
 `tools/list` 返回权威参数 schema，以它为准。所有工具回执都是扁平 JSON，没有 `{"result": ...}` 包装。
+
+## 区域推进：建完一区，主动切下一区
+
+聚焦完全由你自主控制，不需要玩家进 GUI。**可以直接从 A 区切到 B 区，不必先退出**；想回到根区总览就退出聚焦。
+
+```json
+{"name":"focus_region","arguments":{"id":"<B 区 id>"}}
+{"name":"focus_region","arguments":{"root":true}}
+```
+
+`id:"root"` 与 `root:true` 等价，都是退出聚焦回根建造区。
+
+**安全顺序（务必遵守）**
+
+1. `validate_build` 校验本区。
+2. `submit_build` 把本区落进世界。
+3. `get_build_status` 轮询到 `done=true`（`pendingWrites=0`）。
+4. `update_region` 把本区标 `status=DONE`、`progress=100`。
+5. `focus_region` 切下一区；回执带 `previousRegionId`、`exitedToRoot`、`commitBusy`。
+6. 需要下一区已有成果时 `resume` 分页恢复，再 `survey_terrain` 复核地形，然后建模。
+
+**为什么不能颠倒**
+
+- 切聚焦会**卸载旧区的本地体素会话**。还有未提交改动时，`focus_region / create_region(focus=true) / delete_region` 会直接返回错误「当前聚焦区还有未提交的建模改动」，避免静默丢掉刚建好的东西。确实要放弃这些改动才传 `force=true`。
+- **纯删除也算未提交改动**：`get_context` 的 `pendingChanges=true` 就表示本地还有没落盘的变化。`pendingDelta` 只是净增格数，删方块时可能为 0，别只看它。
+- 服务端**同一提交队列不能混合区域**。上一区还在写入（`commitBusy=true`）时对本区 `submit_build` 会被拒收，而客户端提交回执是乐观返回的，所以必须先用 `get_build_status` 等到 `done`。
+- `create_region` 默认 `focus=true` 会立刻切聚焦；只想登记区域、稍后再建就传 `focus=false`。
+- `delete_region` 删掉当前聚焦区或其祖先时，聚焦会回退到父级，同样受未提交增量守卫保护。
 
 ## survey_terrain 地形勘测
 
@@ -252,6 +281,8 @@ url = "http://127.0.0.1:8765/mcp"
 | 请手持外部建造手杖 | 玩家没拿手杖 / 换手了 |
 | 物品还没有选区 | GUI 点「选根区」武装后左键两点 / GUI 输入坐标 / `request_bounds` |
 | 区域外拦截 | 建模超出当前聚焦区；`focus_region` 或调整区域边界 |
+| 还有未提交的建模改动 | 切聚焦/建区/删区/改选区会卸载本地会话；先 `submit_build` 并等 `done`，确要放弃才 `force=true` |
+| 同一提交队列不能混合区域 | 上一区还没写完；`get_build_status` 等到 `done=true` 再提交本区 |
 | 禁建区拦截 | 坐标落入禁建区；修改设计或 `delete_forbidden` |
 | `rejected` 很大 | 越界、非法 id、禁建区；看 `rejectionSamples` |
 | `read_state` 看不到已有建筑 | 先 `resume` 恢复当前区域 |

@@ -61,6 +61,17 @@
 `columnsAboveRegion > 0` 表示真实地表高于选区顶部，需要抬高根区或先挖方。
 Agent 据此选择分层落地、台阶式地基、嵌岩或悬挑，而不是整片拉平；精确尺寸再用 `read_world` 逐格复核。
 
+### 区域推进：建完一区自己切下一区
+
+聚焦由 Agent 自主控制，无需玩家进 GUI。`focus_region` 可直接从 A 区切到 B 区，不必先退出；
+传 `id="root"` 或 `root=true` 即退出聚焦回根建造区。
+
+安全顺序：`validate_build` → `submit_build` → `get_build_status` 等 `done=true` → `update_region` 标 `DONE/100` → `focus_region` 切下一区。
+
+切聚焦会卸载旧区的本地体素会话，因此**有未提交增量时切区/建区/删区会被拒绝**（与 `request_bounds` 一致），
+避免静默丢掉刚建好的成果；确要放弃才传 `force=true`。另外服务端同一提交队列不能混合区域，
+上一区还在写入时（回执 `commitBusy=true`）必须等 `done` 再提交本区。
+
 ## 配置
 
 `config/agentcraft-common.toml`（开发环境 `run/config/agentcraft-common.toml`）：

@@ -1173,12 +1173,18 @@ public final class AgentManager {
     }
 
     private void applyFocusRegion(BuildMemory m, String data, JsonObject out) {
-        String id = Json.str(parseObject(data), "id", "");
+        JsonObject args = parseObject(data);
+        String id = Json.bool(args, "root", false) ? BuildRegion.ROOT_ID : Json.str(args, "id", "");
+        if (id.isBlank()) {
+            regionError(m, out, "请传 id（目标区域）或 root=true（退出聚焦回根建造区）");
+            return;
+        }
         BuildRegion region = m.region(id);
         if (region == null || region.bounds() == null) {
             regionError(m, out, "区域不存在或没有边界：" + id);
             return;
         }
+        String previous = m.activeRegionId;
         m.activeRegionId = region.id;
         m.status = "IDLE";
         m.stage = "聚焦区域 · " + region.name;
@@ -1186,7 +1192,23 @@ public final class AgentManager {
         if (out != null) {
             out.addProperty("focused", true);
             out.addProperty("activeRegionId", region.id);
+            out.addProperty("previousRegionId", previous);
+            out.addProperty("exitedToRoot", BuildRegion.ROOT_ID.equals(region.id));
             out.add("region", Json.GSON.toJsonTree(region));
+            // 上一区的提交队列还没写完时，本区 submit_build 会被「不能混合区域」拒收
+            CommitJob job = commitJobs.get(m.taskId);
+            boolean busy = job != null && !job.pending.isEmpty() && !job.regionId.equals(region.id);
+            out.addProperty("commitBusy", busy);
+            if (busy) {
+                out.addProperty("commitBusyRegionId", job.regionId);
+                out.addProperty("commitBusyPending", job.pending.size());
+                out.addProperty("hint", "上一区还有 " + job.pending.size() + " 格正在写入世界："
+                        + "先用 get_build_status 等到 done，再对本区 submit_build，"
+                        + "否则服务端会因「同一提交队列不能混合区域」拒收");
+            } else {
+                out.addProperty("hint", "已切到 " + region.name + "；需要该区已提交成果时先 resume 分页恢复，"
+                        + "再用 survey_terrain 复核地形后建模");
+            }
         }
         log(m.taskId, "区域", "INFO", "已聚焦 " + region.name + " [" + region.id + "]，后续建模只载入该区域");
     }
