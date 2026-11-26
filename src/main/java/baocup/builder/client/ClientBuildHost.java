@@ -5,7 +5,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +27,6 @@ import com.google.gson.JsonObject;
 import baocup.builder.BuilderConfig;
 import baocup.builder.BuilderMod;
 import baocup.builder.agent.AgentTools;
-import baocup.builder.agent.LlmClient;
 import baocup.builder.agent.McpServer;
 import baocup.builder.agent.ToolExecutor;
 import baocup.builder.agent.VoxelWorld;
@@ -79,7 +77,10 @@ public final class ClientBuildHost {
     private record HeldItem(String taskId, Bounds bounds, String dimension) {
     }
 
-    private final Map<String, Session> sessions = new LinkedHashMap<>();
+    /** 多 Agent 会并发读写会话表，必须并发安全；每个 taskId 一份独立局部世界。 */
+    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    /** 多 Agent 身份表：agentId → 专属 taskId；一个 Agent 独占一个任务，互不踩踏。 */
+    private final AgentRegistry agents = new AgentRegistry();
     private final Map<String, ClientState> states = new ConcurrentHashMap<>();
     private final Queue<Runnable> mainQueue = new ConcurrentLinkedQueue<>();
     /** 动作日志按 taskId 分组：不同手杖对应不同任务，日志不能互相串。 */
@@ -123,6 +124,8 @@ public final class ClientBuildHost {
         }
         sessions.clear();
         states.clear();
+        // 客户端退出即所有 Agent 掉线；服务端认领靠租约到期自动回收，不会永久占空间
+        agents.clear();
         RegionPreviewRenderer.clear();
         mainQueue.clear();
         logsByTask.clear();
@@ -258,31 +261,87 @@ public final class ClientBuildHost {
 
     private JsonArray tools() {
         JsonArray array = new JsonArray();
-        for (JsonElement element : AgentTools.definitions(true)) {
-            JsonObject function = element.getAsJsonObject().getAsJsonObject("function");
-            String name = Json.str(function, "name", "");
-            if (AgentTools.FINISH_BUILD.equals(name)) {
-                continue;
-            }
-            JsonObject tool = new JsonObject();
-            tool.addProperty("name", name);
-            String description = Json.str(function, "description", "");
-            if (AgentTools.CAPTURE.equals(name)) {
-                // MCP 只回文本；这里的描述必须按外部链路的实际能力来写
-                description = "从独立虚拟相机渲染 PNG 并落盘，用于自检 3D 造型、比例与遮挡。"
-                        + "MCP 不回传图片字节：回执给 captureDir 与 photoPaths（可直接读取的绝对路径）、"
-                        + "cameras（各机位坐标 / 朝向 / insideSolid）、localReport 统计。"
-                        + "环境能读本地文件时请自行打开 PNG，否则用 read_state 核对。"
-                        + "机位与朝向完全由你决定（绝对世界坐标，见参数）。";
-            }
-            tool.addProperty("description", description);
-            tool.add("inputSchema", function.getAsJsonObject("parameters"));
-            array.add(tool);
-        }
-        array.add(tool("get_context",
-                "读取当前手持「外部建造手杖」绑定的任务 id 与选区，以及本地建模状态。"
-                        + "开始建造前先调它；返回 held=false 说明没拿手杖。",
+        // 本地建模工具（read_state / list_materials / place_blocks / draw_shape / remove_blocks / capture）
+        // 已是 MCP 原生形式，直接并入；agentId 由下方统一注入。
+        array.addAll(AgentTools.definitions());
+        array.add(tool("agent_register",
+                "注册一个 Agent，取得 agentId 与专属 taskId。多个 Agent 可并行建造，数量不设上限："
+                        + "每个 Agent 独占一个任务，因此各有独立的局部世界、区域树、聚焦区与提交队列，互不踩踏。"
+                        + "留空 taskId 新建专属任务（随后必须 claim_bounds 认领空间才能建模）；"
+                        + "传 taskId 可独占复用手杖已建立的任务，已被别的 Agent 占用则拒绝。"
+                        + "注册后每个工具调用都带上 agentId；不带 agentId 则回退到玩家手持手杖的单人链路。",
+                """
+                        {"type":"object","properties":{
+                          "name":{"type":"string","description":"Agent 名字，便于日志与 list_agents 区分"},
+                          "taskId":{"type":"string","description":"可选：独占复用已有任务；留空则新建专属任务"}
+                        }}"""));
+        array.add(tool("agent_heartbeat",
+                "Agent 心跳：刷新活跃时间，并在已认领时顺带续租（等价 renew_claim）。"
+                        + "建议每 30~60 秒调用一次；租约到期未续租，认领会被自动释放、空间让给排队者。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string"},
+                          "leaseSeconds":{"type":"integer","description":"续租秒数，默认取配置 claimLeaseSeconds"}
+                        },"required":["agentId"]}"""));
+        array.add(tool("agent_leave",
+                "注销 Agent：释放它的全部认领并晋升排队者，清掉本地会话。"
+                        + "已提交到世界的方块保留，接手的 Agent 用 resume 载入继续建。"
+                        + "还有未提交改动时会被拒绝，确要放弃传 force=true。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string"},
+                          "force":{"type":"boolean","description":"true=放弃未提交改动强行注销"}
+                        },"required":["agentId"]}"""));
+        array.add(tool("list_agents",
+                "列出全部在线 Agent：agentId / 名字 / taskId / claimId / 空闲秒数 / 本地格数 / 是否有未提交改动。"
+                        + "用于多 Agent 协作时查看谁在建哪块、谁还占着空间。",
                 "{\"type\":\"object\",\"properties\":{}}"));
+        array.add(tool("claim_bounds",
+                "认领一块建造空间并设为本 Agent 任务的根建造区。同维度内 ACTIVE 认领的包围盒互不相交，"
+                        + "这是「两个 Agent 不会写同一格」的硬保证。空间被占时传 wait=true 排队（先到先得），"
+                        + "排队期间不能 submit_build；轮询 renew_claim / list_claims 看 state 变 ACTIVE 后即可建模。"
+                        + "认领带租约，必须周期性 renew_claim 或 agent_heartbeat 续租。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string"},
+                          "bounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6,
+                                    "description":"绝对坐标 [x1,y1,z1,x2,y2,z2]"},
+                          "wait":{"type":"boolean","description":"true=空间被占时排队而不是直接失败"},
+                          "leaseSeconds":{"type":"integer","description":"租约秒数，默认取配置 claimLeaseSeconds"}
+                        },"required":["agentId","bounds"]}"""));
+        array.add(tool("renew_claim",
+                "续租认领（心跳）。返回 state / queuePosition / leaseSecondsLeft；"
+                        + "排队中的认领同样要续租，否则会被判死释放。认领已被回收时报错，需重新 claim_bounds。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string"},
+                          "claimId":{"type":"string","description":"可选，默认本任务的认领"},
+                          "leaseSeconds":{"type":"integer"}
+                        },"required":["agentId"]}"""));
+        array.add(tool("release_claim",
+                "释放认领，把空间让给排队者（立即晋升）。已提交的方块留在世界里；"
+                        + "建完一个区域务必释放，否则别的 Agent 只能一直排队。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string"},
+                          "claimId":{"type":"string","description":"可选，默认本任务的认领"},
+                          "reason":{"type":"string"}
+                        },"required":["agentId"]}"""));
+        array.add(tool("list_claims",
+                "列出全部认领与排队情况：claimId / agentId / taskId / bounds / state(ACTIVE|WAITING) / "
+                        + "queuePosition / 租约剩余秒数。用于判断空间是否空闲、前面排了几个人。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string","description":"可选，仅用于路由到某个任务"}
+                        }}"""));
+        array.add(tool("get_context",
+                "读取目标任务 id、选区与本地建模状态。开始建造前先调它。"
+                        + "多 Agent：带 agentId 读自己的任务；不带则读玩家手持「外部建造手杖」的任务，"
+                        + "返回 held=false 说明既没带 agentId 也没拿手杖。",
+                """
+                        {"type":"object","properties":{
+                          "agentId":{"type":"string","description":"可选：指定要读取的 Agent 任务"}
+                        }}"""));
         array.add(tool("list_regions",
                 "列出根建造区与所有递归细分区（名称、描述、parentId、状态、进度、边界），并返回 activeRegionId。",
                 "{\"type\":\"object\",\"properties\":{}}"));
@@ -427,6 +486,24 @@ public final class ClientBuildHost {
                         {"type":"object","properties":{
                           "summary":{"type":"string","description":"本轮建造说明"}
                         }}"""));
+        // 多 Agent：给每个工具统一补上 agentId，外部 Agent 才能把调用路由到自己的任务。
+        // 不传 agentId 时仍作用于玩家手持手杖的任务，单人旧用法完全不变。
+        for (JsonElement element : array) {
+            JsonObject schema = element.getAsJsonObject().getAsJsonObject("inputSchema");
+            if (schema == null) {
+                continue;
+            }
+            JsonObject properties = schema.has("properties") && schema.get("properties").isJsonObject()
+                    ? schema.getAsJsonObject("properties") : new JsonObject();
+            if (!properties.has("agentId")) {
+                JsonObject agentId = new JsonObject();
+                agentId.addProperty("type", "string");
+                agentId.addProperty("description", "多 Agent 并行时必填：agent_register 返回的 agentId；"
+                        + "留空则作用于玩家手持手杖的任务");
+                properties.add("agentId", agentId);
+            }
+            schema.add("properties", properties);
+        }
         return array;
     }
 
@@ -445,7 +522,8 @@ public final class ClientBuildHost {
         boolean query = switch (name) {
             case "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
                     "list_regions", "create_region", "update_region", "delete_region", "focus_region",
-                    "list_forbidden_zones", "create_forbidden", "delete_forbidden", "request_bounds" -> true;
+                    "list_forbidden_zones", "create_forbidden", "delete_forbidden", "request_bounds",
+                    "claim_bounds", "release_claim", "renew_claim", "list_claims" -> true;
             default -> false;
         };
         int timeout = "resume".equals(name) ? Math.max(60, BuilderConfig.mcpToolTimeoutSeconds())
@@ -530,7 +608,11 @@ public final class ClientBuildHost {
     private void dispatch(String name, JsonObject args, CompletableFuture<JsonObject> future) {
         try {
             switch (name) {
-                case "get_context" -> future.complete(context());
+                case "agent_register" -> agentRegister(args, future);
+                case "agent_heartbeat" -> agentHeartbeat(args, future);
+                case "agent_leave" -> agentLeave(args, future);
+                case "list_agents" -> future.complete(listAgents());
+                case "get_context" -> future.complete(context(args));
                 case "request_bounds" -> requestBounds(args, future);
                 case "submit_build" -> submitBuild(args, future);
                 case "focus_region", "create_region", "delete_region" -> {
@@ -539,14 +621,36 @@ public final class ClientBuildHost {
                         sendQuery(name, args, future);
                     }
                 }
-                case "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
+                case "claim_bounds" -> {
+                    // 认领成功后把 claimId 记进身份表，后续续租/释放不必再传
+                    CompletableFuture<JsonObject> relay = new CompletableFuture<>();
+                    relay.whenComplete((result, err) -> {
+                        if (result != null && result.has("claimId")) {
+                            AgentRegistry.Slot slot = agents.get(Json.str(args, "agentId", ""));
+                            if (slot != null) {
+                                slot.claimId = Json.str(result, "claimId", "");
+                            }
+                        }
+                        future.complete(result == null ? error("认领没有回执") : result);
+                    });
+                    sendQuery("claim_bounds", args, relay);
+                }
+                case "list_claims" -> {
+                    // 认领板是全局的：没带 agentId 又没拿手杖时，借任一在线 Agent 的任务路由
+                    if (targetTask(args) == null && !agents.all().isEmpty()) {
+                        args.addProperty("agentId", agents.all().iterator().next().agentId);
+                    }
+                    sendQuery("list_claims", args, future);
+                }
+                case "release_claim", "renew_claim",
+                        "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
                         "list_regions", "update_region",
                         "list_forbidden_zones", "create_forbidden", "delete_forbidden"
                         -> sendQuery(name, args, future);
                 case "validate_build" -> {
-                    HeldItem validationHeld = held();
-                    String poolKey = validationHeld == null ? "validation" : validationHeld.taskId();
-                    Session validationSession = validationHeld == null ? null : sessions.get(validationHeld.taskId());
+                    String validationTask = targetTask(args);
+                    String poolKey = validationTask == null ? "validation" : validationTask;
+                    Session validationSession = validationTask == null ? null : sessions.get(validationTask);
                     poolFor(poolKey).execute(() -> {
                         try {
                             future.complete(validateBuild(validationSession, args));
@@ -571,18 +675,18 @@ public final class ClientBuildHost {
         if (Json.bool(args, "force", false)) {
             return false;
         }
-        HeldItem held = held();
-        if (held == null || held.taskId() == null) {
+        String taskId = targetTask(args);
+        if (taskId == null) {
             return false;
         }
-        Session session = sessions.get(held.taskId());
+        Session session = sessions.get(taskId);
         if (session == null) {
             return false;
         }
         if (!hasUnsubmitted(session)) {
             return false;
         }
-        ClientState state = states.get(held.taskId());
+        ClientState state = states.get(taskId);
         String current = state == null ? session.regionId : state.activeRegionId;
         boolean switches;
         if ("create_region".equals(name)) {
@@ -630,19 +734,180 @@ public final class ClientBuildHost {
         return false;
     }
 
-    private JsonObject context() {
+    /**
+     * 解析本次调用作用于哪个建造任务：显式 agentId 优先（多 Agent 并行），
+     * 否则回退到玩家手持手杖（单人旧链路，保持兼容）。
+     */
+    private String targetTask(JsonObject args) {
+        String agentId = Json.str(args, "agentId", "");
+        if (!agentId.isBlank()) {
+            AgentRegistry.Slot slot = agents.get(agentId);
+            if (slot != null) {
+                agents.touch(agentId);
+                return slot.taskId;
+            }
+            return null;
+        }
         HeldItem held = held();
+        return held == null ? null : held.taskId();
+    }
+
+    /** agentId 写了但查不到时统一报错，避免静默落到手杖任务上。 */
+    private boolean unknownAgent(JsonObject args, CompletableFuture<JsonObject> future) {
+        String agentId = Json.str(args, "agentId", "");
+        if (!agentId.isBlank() && agents.get(agentId) == null) {
+            future.complete(error("未知 agentId：" + agentId + "；先调用 agent_register 注册，"
+                    + "或用 list_agents 查看在线 Agent"));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 注册一个 Agent，拿到 agentId 与专属 taskId。数量不设上限。
+     * 留空 taskId 新建专属任务；传 taskId 则独占复用手杖已建立的任务（已被占用则拒绝）。
+     */
+    private void agentRegister(JsonObject args, CompletableFuture<JsonObject> future) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.player == null) {
+            future.complete(error("请先进入一个世界再注册 Agent"));
+            return;
+        }
+        String attachTask = Json.str(args, "taskId", "");
+        boolean attached = !attachTask.isBlank();
+        if (attached && agents.taskTaken(attachTask)) {
+            AgentRegistry.Slot owner = agents.byTask(attachTask);
+            future.complete(error("任务 " + shortId(attachTask) + " 已被 Agent "
+                    + (owner == null ? "?" : owner.agentId) + " 独占；"
+                    + "一个 Agent 必须独占一个任务，请留空 taskId 新建自己的任务"));
+            return;
+        }
+        AgentRegistry.Slot slot = agents.register(Json.str(args, "name", ""), attachTask, attached);
+        if (slot == null) {
+            future.complete(error("该任务刚被其它 Agent 抢占，请重试或留空 taskId 新建"));
+            return;
+        }
+        if (!attached) {
+            // 新建任务：让服务端建立记忆并把本玩家加为观察者，之后才能查询与提交
+            PacketDistributor.sendToServer(new ModPackets.C2SAction(slot.taskId, "sync", ""));
+        }
         JsonObject out = new JsonObject();
-        if (held == null) {
+        out.addProperty("agentId", slot.agentId);
+        out.addProperty("agentName", slot.name);
+        out.addProperty("taskId", slot.taskId);
+        out.addProperty("attached", attached);
+        out.addProperty("onlineAgents", agents.size());
+        out.addProperty("hint", attached
+                ? "已独占复用该任务；此后每个工具都带 agentId=\"" + slot.agentId + "\""
+                : "已新建专属任务；下一步 claim_bounds 认领选区（被占可 wait=true 排队），"
+                + "此后每个工具都带 agentId=\"" + slot.agentId + "\"");
+        logLine(slot.taskId, "Agent 注册 " + slot.name + "（" + slot.agentId + "）");
+        future.complete(out);
+    }
+
+    /** 心跳：刷新本地活跃时间，并顺带续租认领（有认领时）。 */
+    private void agentHeartbeat(JsonObject args, CompletableFuture<JsonObject> future) {
+        String agentId = Json.str(args, "agentId", "");
+        AgentRegistry.Slot slot = agents.get(agentId);
+        if (slot == null) {
+            future.complete(error("未知 agentId：" + agentId + "；先调用 agent_register"));
+            return;
+        }
+        agents.touch(agentId);
+        if (slot.claimId.isBlank()) {
+            JsonObject out = new JsonObject();
+            out.addProperty("agentId", agentId);
+            out.addProperty("alive", true);
+            out.addProperty("hint", "还没有认领选区；调用 claim_bounds 后才需要续租");
+            future.complete(out);
+            return;
+        }
+        sendQuery("renew_claim", args, future);
+    }
+
+    /** 注销：释放该 Agent 的全部认领，腾出空间给排队者，并清掉本地会话。 */
+    private void agentLeave(JsonObject args, CompletableFuture<JsonObject> future) {
+        String agentId = Json.str(args, "agentId", "");
+        AgentRegistry.Slot slot = agents.get(agentId);
+        if (slot == null) {
+            future.complete(error("未知 agentId：" + agentId));
+            return;
+        }
+        if (hasUnsubmitted(sessions.get(slot.taskId)) && !Json.bool(args, "force", false)) {
+            future.complete(error("该 Agent 还有未提交的建模改动；先 submit_build 落盘，"
+                    + "或传 force=true 明确放弃后再注销"));
+            return;
+        }
+        CompletableFuture<JsonObject> relay = new CompletableFuture<>();
+        relay.whenComplete((result, err) -> {
+            agents.leave(agentId);
+            sessions.remove(slot.taskId);
+            resumeTotals.remove(slot.taskId);
+            JsonObject out = new JsonObject();
+            out.addProperty("left", true);
+            out.addProperty("agentId", agentId);
+            out.addProperty("taskId", slot.taskId);
+            out.addProperty("onlineAgents", agents.size());
+            if (result != null) {
+                out.add("claimRelease", result);
+            }
+            out.addProperty("hint", "已注销并释放认领；已提交的方块留在世界里，"
+                    + "接手的 Agent 用 resume 载入继续建");
+            future.complete(out);
+        });
+        if (slot.claimId.isBlank()) {
+            relay.complete(new JsonObject());
+        } else {
+            sendQuery("release_claim", args, relay);
+        }
+    }
+
+    private JsonObject listAgents() {
+        JsonObject out = new JsonObject();
+        JsonArray array = new JsonArray();
+        long now = System.currentTimeMillis();
+        for (AgentRegistry.Slot slot : agents.all()) {
+            JsonObject one = new JsonObject();
+            one.addProperty("agentId", slot.agentId);
+            one.addProperty("agentName", slot.name);
+            one.addProperty("taskId", slot.taskId);
+            one.addProperty("attached", slot.attached);
+            one.addProperty("claimId", slot.claimId);
+            one.addProperty("idleSeconds", Math.max(0, (now - slot.lastSeen) / 1000));
+            Session session = sessions.get(slot.taskId);
+            one.addProperty("localBlocks", session == null ? 0 : session.world.size());
+            one.addProperty("pendingChanges", hasUnsubmitted(session));
+            array.add(one);
+        }
+        out.add("agents", array);
+        out.addProperty("total", agents.size());
+        out.addProperty("note", "Agent 数量不设上限；每个 Agent 独占一个 taskId，"
+                + "因此各有独立的局部世界、聚焦区与提交队列，可同时建造");
+        return out;
+    }
+
+    private JsonObject context(JsonObject args) {
+        String taskId = targetTask(args);
+        JsonObject out = new JsonObject();
+        AgentRegistry.Slot slot = agents.byTask(taskId);
+        if (slot != null) {
+            out.addProperty("agentId", slot.agentId);
+            out.addProperty("agentName", slot.name);
+            out.addProperty("claimId", slot.claimId);
+        }
+        out.addProperty("onlineAgents", agents.size());
+        if (taskId == null) {
             out.addProperty("held", false);
-            out.addProperty("hint", "让玩家手持「外部建造手杖」后再调用；"
-                    + "选区可由玩家左键两次、GUI 手动输入，或由你调用 request_bounds 设定");
+            out.addProperty("hint", "多 Agent：先 agent_register 取得 agentId，再 claim_bounds 认领选区；"
+                    + "单人旧链路：让玩家手持「外部建造手杖」后再调用");
             return out;
         }
         out.addProperty("held", true);
-        out.addProperty("taskId", held.taskId() == null ? "" : held.taskId());
-        ClientState state = held.taskId() == null ? null : states.get(held.taskId());
-        Bounds bounds = state == null ? held.bounds() : state.activeBounds();
+        out.addProperty("taskId", taskId);
+        ClientState state = states.get(taskId);
+        HeldItem held = held();
+        Bounds bounds = state != null ? state.activeBounds()
+                : (held != null && taskId.equals(held.taskId()) ? held.bounds() : null);
         if (state != null) {
             out.addProperty("activeRegionId", state.activeRegionId);
             out.addProperty("regionCount", state.safeRegions().size());
@@ -683,10 +948,11 @@ public final class ClientBuildHost {
                     + "动工前先调 survey_terrain 拿高度图 / 坡度 / 水域植被 / 可建台地，"
                     + "再决定建筑如何与地形结合（分层落地、台阶地基、嵌岩或悬挑）");
         } else {
-            out.addProperty("hint", "还没有选区：可让玩家左键两次 / GUI 手动输入，"
-                    + "或调用 request_bounds 由你设定");
+            out.addProperty("hint", slot != null
+                    ? "还没有选区：调用 claim_bounds 认领一块空间（被占可 wait=true 排队）"
+                    : "还没有选区：可让玩家左键两次 / GUI 手动输入，或调用 request_bounds 由你设定");
         }
-        Session session = held.taskId() == null ? null : sessions.get(held.taskId());
+        Session session = sessions.get(taskId);
         out.addProperty("localBlocks", session == null ? 0 : session.world.size());
         out.addProperty("localCaptures", session == null ? 0 : session.captures.size());
         out.addProperty("submitCount", session == null ? 0 : session.submitCount);
@@ -700,16 +966,39 @@ public final class ClientBuildHost {
 
     /** 向服务端发一次查询，等待 S2CQueryResult 回包；超时由 callTool 统一处理。 */
     private void sendQuery(String query, JsonObject args, CompletableFuture<JsonObject> future) {
-        HeldItem held = held();
-        if (held == null || held.taskId() == null) {
-            future.complete(error("请让玩家手持「外部建造手杖」后再查询"));
+        String taskId = targetTask(args);
+        if (taskId == null) {
+            String agentId = Json.str(args, "agentId", "");
+            future.complete(error(agentId.isBlank()
+                    ? "请让玩家手持「外部建造手杖」，或先 agent_register 取得 agentId 后再查询"
+                    : "未知 agentId：" + agentId + "；先调用 agent_register 注册"));
             return;
+        }
+        // 认领类查询要带 Agent 名字，从身份表补齐，省得每个调用方重复传
+        AgentRegistry.Slot slot = agents.byTask(taskId);
+        if (slot != null && !args.has("agentName")) {
+            args.addProperty("agentName", slot.name);
         }
         String requestId = "q" + querySeq.incrementAndGet();
         pendingQueries.put(requestId, future);
-        future.whenComplete((result, error) -> pendingQueries.remove(requestId));
+        future.whenComplete((result, error) -> {
+            pendingQueries.remove(requestId);
+            // 跟踪认领状态：排队时客户端就拦下提交，避免服务端静默拒收而回执却报 submitted
+            if (result == null || slot == null) {
+                return;
+            }
+            if (("claim_bounds".equals(query) || "renew_claim".equals(query)) && result.has("state")) {
+                slot.claimState = Json.str(result, "state", "");
+                if (result.has("claimId")) {
+                    slot.claimId = Json.str(result, "claimId", slot.claimId);
+                }
+            } else if ("release_claim".equals(query) && Json.bool(result, "released", false)) {
+                slot.claimId = "";
+                slot.claimState = "";
+            }
+        });
         PacketDistributor.sendToServer(new ModPackets.C2SQuery(
-                held.taskId(), requestId, query, Json.GSON.toJson(args)));
+                taskId, requestId, query, Json.GSON.toJson(args)));
     }
 
     /** 服务端查询结果回调（网络线程）：只碰线程安全容器，载入世界投递回主线程。 */
@@ -750,13 +1039,15 @@ public final class ClientBuildHost {
             future.complete(error(Json.str(json, "error", "恢复失败")));
             return;
         }
+        // Agent 任务没有手杖，只要是在线 Agent 的专属任务就允许恢复
+        boolean agentTask = agents.byTask(taskId) != null;
         HeldItem held = held();
-        if (held == null || taskId.isBlank() || !taskId.equals(held.taskId())) {
+        if (taskId.isBlank() || (!agentTask && (held == null || !taskId.equals(held.taskId())))) {
             resumeTotals.remove(taskId);
-            future.complete(error("手杖与归档任务不一致，无法恢复"));
+            future.complete(error("任务与当前手杖 / 在线 Agent 不一致，无法恢复"));
             return;
         }
-        Session session = sessionFor(held);
+        Session session = sessionFor(sessionHandle(taskId));
         String responseRegion = Json.str(json, "regionId", session == null ? "" : session.regionId);
         if (session == null || !session.regionId.equals(responseRegion)) {
             resumeTotals.remove(taskId);
@@ -812,6 +1103,22 @@ public final class ClientBuildHost {
         future.complete(out);
         logLine(taskId, "从归档 v" + Json.integer(json, "version", 0)
                 + " 恢复区域 " + session.regionId + "，共 " + totalLoaded + " 格");
+    }
+
+    /**
+     * 为目标任务构造会话入口。Agent 任务没有手杖物品，范围取服务端同步下来的聚焦区；
+     * 手杖任务仍走原路径，保持旧行为不变。
+     */
+    private HeldItem sessionHandle(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return null;
+        }
+        HeldItem held = held();
+        if (held != null && taskId.equals(held.taskId())) {
+            return held;
+        }
+        ClientState state = states.get(taskId);
+        return new HeldItem(taskId, state == null ? null : state.activeBounds(), dimension());
     }
 
     private Session sessionFor(HeldItem held) {
@@ -1034,21 +1341,33 @@ public final class ClientBuildHost {
     }
 
     private void submitTool(String name, JsonObject args, CompletableFuture<JsonObject> future) {
-        HeldItem held = held();
-        if (held == null || held.taskId() == null) {
-            future.complete(error("请让玩家手持「外部建造手杖」并选好范围"));
+        String taskId = targetTask(args);
+        if (taskId == null) {
+            future.complete(error(Json.str(args, "agentId", "").isBlank()
+                    ? "请让玩家手持「外部建造手杖」并选好范围，或先 agent_register + claim_bounds"
+                    : "未知 agentId；先调用 agent_register 注册"));
             return;
         }
+        HeldItem held = sessionHandle(taskId);
         Session session = sessionFor(held);
         if (session == null) {
-            future.complete(error("当前区域还没有选区：可调用 request_bounds 设定根区，"
+            future.complete(error(agents.byTask(taskId) != null
+                    ? "本 Agent 还没有选区：先调用 claim_bounds 认领一块空间（被占可 wait=true 排队）"
+                    : "当前区域还没有选区：可调用 request_bounds 设定根区，"
                     + "或让玩家左键两次 / 在 GUI 里手动输入坐标"));
             return;
         }
-        poolFor(held.taskId()).submit(() -> {
+        // Agent 任务必须先认领空间才能建模，避免写进别人认领的区域或继承来的玩家选区
+        AgentRegistry.Slot slot = agents.byTask(taskId);
+        if (slot != null && slot.claimId.isBlank()) {
+            future.complete(error("本 Agent 还没有认领选区：先调用 claim_bounds"
+                    + "（空间被占可 wait=true 排队，晋升为 ACTIVE 后再建模）"));
+            return;
+        }
+        poolFor(taskId).submit(() -> {
             try {
                 ToolExecutor.Outcome outcome = session.executor.execute(
-                        new LlmClient.ToolCall("local_" + (++callSeq), name, Json.GSON.toJson(args)));
+                        new ToolExecutor.ToolCall("local_" + (++callSeq), name, Json.GSON.toJson(args)));
                 session.collect(outcome);
                 if (MUTATING_TOOLS.contains(name)) {
                     session.revision++;
@@ -1094,6 +1413,21 @@ public final class ClientBuildHost {
      * 客户端在 tick 里等到同步完成再回执。
      */
     private void requestBounds(JsonObject args, CompletableFuture<JsonObject> future) {
+        String agentId = Json.str(args, "agentId", "");
+        if (!agentId.isBlank()) {
+            // Agent 任务没有手杖 NBT 可写：设定范围走认领链路，顺带拿到空间隔离与排队
+            AgentRegistry.Slot slot = agents.get(agentId);
+            if (slot == null) {
+                future.complete(error("未知 agentId：" + agentId + "；先调用 agent_register"));
+                return;
+            }
+            if (hasUnsubmitted(sessions.get(slot.taskId))) {
+                future.complete(error("还有未提交的建模改动；改选区会重置本地世界，请先 submit_build"));
+                return;
+            }
+            sendQuery("claim_bounds", args, future);
+            return;
+        }
         HeldItem held = held();
         if (held == null || held.taskId() == null) {
             future.complete(error("请让玩家手持「外部建造手杖」后再设定范围"));
@@ -1167,12 +1501,23 @@ public final class ClientBuildHost {
      * 每包最多 BATCH_BLOCKS 格，最后一批带 last=true。
      */
     private void submitBuild(JsonObject args, CompletableFuture<JsonObject> future) {
-        HeldItem held = held();
-        if (held == null || held.taskId() == null) {
-            future.complete(error("请让玩家手持「外部建造手杖」并选好坐标"));
+        String taskId = targetTask(args);
+        if (taskId == null) {
+            future.complete(error(Json.str(args, "agentId", "").isBlank()
+                    ? "请让玩家手持「外部建造手杖」并选好坐标，或先 agent_register + claim_bounds"
+                    : "未知 agentId；先调用 agent_register 注册"));
             return;
         }
-        Session session = sessions.get(held.taskId());
+        // 排队中的认领还没拿到空间：客户端先拦下，避免服务端拒收但回执仍报 submitted
+        AgentRegistry.Slot slot = agents.byTask(taskId);
+        if (slot != null && "WAITING".equals(slot.claimState)) {
+            future.complete(error("认领仍在排队，空间还没轮到你，不能提交；"
+                    + "先 renew_claim / agent_heartbeat 续租并轮询到 state=ACTIVE，"
+                    + "或用 list_claims 看前面排了几位"));
+            return;
+        }
+        HeldItem held = sessionHandle(taskId);
+        Session session = sessions.get(taskId);
         if (session == null) {
             future.complete(error("本地还没有任何建模；先用 draw_shape / place_blocks"));
             return;
@@ -1385,7 +1730,7 @@ public final class ClientBuildHost {
             }
             this.forbiddenZones = List.copyOf(forbidden);
             this.world = new VoxelWorld(bounds, minY, maxY, forbidden);
-            this.executor = new ToolExecutor(taskId, bounds, world, captureDir(taskId + "/" + regionId), 0, true);
+            this.executor = new ToolExecutor(taskId, bounds, world, captureDir(taskId + "/" + regionId), 0);
         }
 
         void collect(ToolExecutor.Outcome outcome) {

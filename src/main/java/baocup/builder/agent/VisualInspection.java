@@ -18,12 +18,16 @@ import baocup.builder.BuilderMod;
 import baocup.builder.memory.BuildMemory;
 import baocup.builder.util.Bounds;
 
-/** 视觉检查编排：把建筑周围若干台独立相机拍成高清 PNG，并生成一份本地统计报告。 */
+/**
+ * 离屏拍照：把若干台独立虚拟相机渲染成高清 PNG 落盘，并生成一份本地统计报告。
+ *
+ * 只负责渲染与写盘，不做任何模型分析；MCP 回执给绝对路径，由外部 Agent 自行打开核对。
+ */
 public final class VisualInspection {
-    /** 1024×640 的照片逐像素光线投射较重，用小线程池并发渲染不同机位，报告顺序仍按机位顺序输出。 */
+    /** 逐像素光线投射较重，用小线程池并发渲染不同机位，报告顺序仍按机位顺序输出。 */
     private static final ExecutorService WORKERS = Executors.newFixedThreadPool(
             Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())), runnable -> {
-                Thread thread = new Thread(runnable, "builder-visual-raytrace");
+                Thread thread = new Thread(runnable, "builder-photo-raytrace");
                 thread.setDaemon(true);
                 return thread;
             });
@@ -33,7 +37,6 @@ public final class VisualInspection {
 
     public static final class Batch {
         public final List<BuildMemory.CaptureLine> lines = new ArrayList<>();
-        public final List<byte[]> images = new ArrayList<>();
         public String localReport = "";
     }
 
@@ -95,7 +98,6 @@ public final class VisualInspection {
                 line.ts = System.currentTimeMillis();
                 line.materials = topMaterials(frame.materials);
                 batch.lines.add(line);
-                batch.images.add(frame.png);
 
                 int total = Math.max(1, frame.blockPixels + frame.skyPixels);
                 report.append("· ").append(pose.name).append(" [").append(pose.id).append("] ")
@@ -109,28 +111,6 @@ public final class VisualInspection {
         }
         batch.localReport = report.toString();
         return batch;
-    }
-
-    /**
-     * 从一组照片里等间隔挑出最多 max 张，首尾都保留：
-     * 这样环绕视角、俯视、人眼高度与 AI 补拍视角不会全被截断掉。
-     */
-    public static List<byte[]> pickImages(List<byte[]> images, int max) {
-        if (images == null || images.isEmpty() || max <= 0) {
-            return new ArrayList<>();
-        }
-        if (images.size() <= max) {
-            return new ArrayList<>(images);
-        }
-        if (max == 1) {
-            return new ArrayList<>(List.of(images.get(images.size() - 1)));
-        }
-        List<byte[]> picked = new ArrayList<>(max);
-        for (int i = 0; i < max; i++) {
-            int index = (int) ((long) i * (images.size() - 1) / (max - 1));
-            picked.add(images.get(index));
-        }
-        return picked;
     }
 
     /** 并发渲染各机位；返回列表与 poses 一一对应，失败的机位为 null。 */

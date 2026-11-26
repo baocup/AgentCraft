@@ -22,20 +22,14 @@ import com.google.gson.JsonObject;
 import com.google.gson.reflect.TypeToken;
 
 import baocup.builder.BuilderMod;
-import baocup.builder.agent.CrossCheckResult;
 import baocup.builder.agent.Placement;
-import baocup.builder.agent.SceneFact;
-import baocup.builder.agent.SceneSemantic;
 import baocup.builder.util.Json;
 
-/** 磁盘备份层：任务 JSON、任务索引、完整方块图、结构化事实层/语义层/互校结果、玩家选区。 */
+/** 磁盘备份层：任务 JSON、任务索引、完整方块图、照片目录、玩家选区。 */
 public final class MemoryStore {
     private final Path root;
     private final Path tasks;
     private final Path blocksDir;
-    private final Path factsDir;
-    private final Path semanticsDir;
-    private final Path crossChecksDir;
     private final Path capturesDir;
     private final Path selectionFile;
 
@@ -43,9 +37,6 @@ public final class MemoryStore {
         this.root = gameDir.resolve("config/agentcraft/memory");
         this.tasks = root.resolve("tasks");
         this.blocksDir = root.resolve("blocks");
-        this.factsDir = root.resolve("facts");
-        this.semanticsDir = root.resolve("semantics");
-        this.crossChecksDir = root.resolve("crosschecks");
         this.capturesDir = root.resolve("captures");
         this.selectionFile = root.resolve("selections.json");
     }
@@ -63,9 +54,6 @@ public final class MemoryStore {
         try {
             Files.createDirectories(tasks);
             Files.createDirectories(blocksDir);
-            Files.createDirectories(factsDir);
-            Files.createDirectories(semanticsDir);
-            Files.createDirectories(crossChecksDir);
             Files.createDirectories(capturesDir);
         } catch (IOException e) {
             BuilderMod.LOGGER.error("[建造] 无法创建记忆目录 {}", root, e);
@@ -91,10 +79,6 @@ public final class MemoryStore {
                 BuildMemory memory = Json.PRETTY.fromJson(text, BuildMemory.class);
                 if (memory != null && memory.taskId != null && !memory.taskId.isBlank()) {
                     ensureCollections(memory);
-                    // 三层结构化记忆各自独立文件，旧存档缺文件时保持 null（由后续建造补建）
-                    memory.fact = loadFact(memory.taskId);
-                    memory.semantic = loadSemantic(memory.taskId);
-                    memory.crossCheck = loadCrossCheck(memory.taskId);
                     memory.dirty = false;
                     out.put(memory.taskId, memory);
                 }
@@ -107,97 +91,24 @@ public final class MemoryStore {
 
     private static void ensureCollections(BuildMemory m) {
         if (m.instructions == null) m.instructions = new ArrayList<>();
-        if (m.chat == null) m.chat = new ArrayList<>();
         if (m.logs == null) m.logs = new ArrayList<>();
         if (m.versions == null) m.versions = new ArrayList<>();
-        if (m.zones == null) m.zones = new ArrayList<>();
         if (m.materials == null) m.materials = new LinkedHashMap<>();
-        if (m.entities == null) m.entities = new ArrayList<>();
         if (m.captures == null) m.captures = new ArrayList<>();
-        if (m.visualIssues == null) m.visualIssues = new ArrayList<>();
-        if (m.cameraMarkers == null) m.cameraMarkers = new ArrayList<>();
-        if (m.visualReport == null) m.visualReport = "";
-        for (Placement placement : m.entities) {
-            placement.normalize();
-        }
         if (m.status == null) m.status = "IDLE";
         if (m.stage == null) m.stage = "待命";
         if (m.userBrief == null) m.userBrief = "";
         m.linkMode = "external";
         m.ensureRegions();
         if (m.notes == null) m.notes = "";
-        if (m.currentPlanJson == null) m.currentPlanJson = "";
-        if (m.planDocument == null) m.planDocument = "";
         if (m.dimension == null) m.dimension = "minecraft:overworld";
     }
 
     public void save(BuildMemory memory) {
         ensureCollections(memory);
         writeJson(tasks.resolve(memory.taskId + ".json"), Json.PRETTY.toJson(memory));
-        saveFact(memory);
-        saveSemantic(memory);
-        saveCrossCheck(memory);
         writeIndex();
         memory.dirty = false;
-    }
-
-    public void saveFact(BuildMemory memory) {
-        if (memory.fact != null) {
-            memory.fact.ensureCollections();
-            writeJson(factsDir.resolve(memory.taskId + ".json"), Json.PRETTY.toJson(memory.fact));
-        }
-    }
-
-    public SceneFact loadFact(String taskId) {
-        SceneFact fact = readPojo(factsDir.resolve(taskId + ".json"), SceneFact.class);
-        if (fact != null) {
-            fact.ensureCollections();
-            fact.rebuildIndex();
-        }
-        return fact;
-    }
-
-    public void saveSemantic(BuildMemory memory) {
-        if (memory.semantic != null) {
-            memory.semantic.ensureCollections();
-            writeJson(semanticsDir.resolve(memory.taskId + ".json"), Json.PRETTY.toJson(memory.semantic));
-        }
-    }
-
-    public SceneSemantic loadSemantic(String taskId) {
-        SceneSemantic semantic = readPojo(semanticsDir.resolve(taskId + ".json"), SceneSemantic.class);
-        if (semantic != null) {
-            semantic.ensureCollections();
-        }
-        return semantic;
-    }
-
-    public void saveCrossCheck(BuildMemory memory) {
-        if (memory.crossCheck != null) {
-            memory.crossCheck.ensureCollections();
-            writeJson(crossChecksDir.resolve(memory.taskId + ".json"),
-                    Json.PRETTY.toJson(memory.crossCheck));
-        }
-    }
-
-    public CrossCheckResult loadCrossCheck(String taskId) {
-        CrossCheckResult result = readPojo(crossChecksDir.resolve(taskId + ".json"), CrossCheckResult.class);
-        if (result != null) {
-            result.ensureCollections();
-        }
-        return result;
-    }
-
-    private static <T> T readPojo(Path file, Class<T> type) {
-        if (!Files.isRegularFile(file)) {
-            return null;
-        }
-        try {
-            return Json.PRETTY.fromJson(Files.readString(file, StandardCharsets.UTF_8), type);
-        } catch (Exception e) {
-            BuilderMod.LOGGER.warn("[建造] 跳过损坏的结构化记忆 {}：{}", file, e.getMessage());
-            return null;
-        }
     }
 
     private void writeIndex() {

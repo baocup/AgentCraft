@@ -20,7 +20,7 @@ import baocup.builder.util.Bounds;
  * 「世界里真实的」两套坐标打架。任何写入都做硬校验，并把实际落地范围与被拒条目回执给模型。
  */
 public final class VoxelWorld {
-    /** 与 Placement.key() / PlanCompiler.packedKey() 完全一致的坐标打包方式，渲染器可直接命中。 */
+    /** 与 Placement.key() 完全一致的坐标打包方式，渲染器可直接命中。 */
     public static long key(int x, int y, int z) {
         return (((long) x & 0x3FFFFFF) << 38)
                 | (((long) z & 0x3FFFFFF) << 12)

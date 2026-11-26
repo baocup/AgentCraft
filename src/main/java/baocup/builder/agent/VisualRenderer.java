@@ -94,7 +94,7 @@ public final class VisualRenderer {
         int cameraCellY = floor(pose.y);
         int cameraCellZ = floor(pose.z);
         Placement cameraBlock = voxels.get(
-                PlanCompiler.packedKey(cameraCellX, cameraCellY, cameraCellZ));
+                VoxelWorld.key(cameraCellX, cameraCellY, cameraCellZ));
         boolean cameraInSolid = cameraBlock != null
                 && !"minecraft:air".equals(cameraBlock.block);
         double span = Math.max(bounds.sizeX(), Math.max(bounds.sizeY(), bounds.sizeZ()));
@@ -203,7 +203,7 @@ public final class VisualRenderer {
                     double travel = 0.0;
 
                     while (travel <= limit) {
-                        Placement placement = voxels.get(PlanCompiler.packedKey(cx, cy, cz));
+                        Placement placement = voxels.get(VoxelWorld.key(cx, cy, cz));
                         boolean selfCell = cameraInSolid
                                 && cx == cameraCellX && cy == cameraCellY && cz == cameraCellZ;
                         if (!selfCell && placement != null

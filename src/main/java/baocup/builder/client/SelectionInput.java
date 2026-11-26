@@ -12,7 +12,7 @@ import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 /**
- * 建造指令物品的左键选点。
+ * 外部建造手杖的左键选点。
  *
  * Minecraft 的「左键点空」事件只在客户端触发（LeftClickEmpty 明确说明服务端不知情），
  * 所以统一在客户端用攻击键触发事件做边沿检测，再发一个自定义包给服务端，

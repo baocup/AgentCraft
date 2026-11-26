@@ -3,14 +3,12 @@ package baocup.builder.agent;
 import java.util.ArrayList;
 import java.util.List;
 
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-
 import baocup.builder.util.Bounds;
-import baocup.builder.util.Json;
 
-/** 建筑周围的相机阵列：环绕视角 + 俯视 + 人眼高度，以及 AI 自由指定的额外视角。 */
+/**
+ * 建筑周围的默认相机阵列：环绕视角 + 俯视 + 人眼高度。
+ * 外部 Agent 也可以经 capture 的 cameras 参数完全自定义机位，这里只提供缺省视角。
+ */
 public final class CameraRig {
     private static final String[] DIRECTIONS = {
             "东南", "南", "西南", "西", "西北", "北", "东北", "东"
@@ -71,78 +69,4 @@ public final class CameraRig {
         return selected;
     }
 
-    /** 解析 GUI 里的自定义视角字符串：x,y,z,yaw,pitch。 */
-    public static CameraPose custom(String text) {
-        String[] parts = text == null ? new String[0] : text.split("[,，\\s]+");
-        if (parts.length < 5) {
-            throw new IllegalArgumentException("自定义视角需要 5 个数字：x,y,z,yaw,pitch");
-        }
-        try {
-            double x = Double.parseDouble(parts[0]);
-            double y = Double.parseDouble(parts[1]);
-            double z = Double.parseDouble(parts[2]);
-            float yaw = Float.parseFloat(parts[3]);
-            float pitch = Float.parseFloat(parts[4]);
-            return new CameraPose("custom-" + System.currentTimeMillis(), "自定义相机",
-                    x, y, z, yaw, pitch, "玩家手动指定");
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("视角参数必须是数字：" + e.getMessage());
-        }
-    }
-
-    /** 解析视觉模型「我还想看哪些角度」的输出，坐标会被裁剪到选区附近的合理范围。 */
-    public static List<CameraPose> requestedViews(String raw, Bounds bounds, int max) {
-        List<CameraPose> out = new ArrayList<>();
-        if (raw == null || raw.isBlank()) {
-            return out;
-        }
-        String json = LlmClient.extractJson(raw);
-        if (json == null) {
-            return out;
-        }
-        JsonObject root;
-        try {
-            root = Json.GSON.fromJson(json, JsonObject.class);
-        } catch (Exception e) {
-            return out;
-        }
-        if (root == null || !root.isJsonObject()) {
-            return out;
-        }
-        JsonArray views = root.getAsJsonArray("requestedViews");
-        if (views == null) {
-            return out;
-        }
-        double cx = (bounds.minX() + bounds.maxX()) / 2.0;
-        double cy = (bounds.minY() + bounds.maxY()) / 2.0;
-        double cz = (bounds.minZ() + bounds.maxZ()) / 2.0;
-        double limit = Math.max(bounds.sizeX(), bounds.sizeZ()) * 3.0 + 32.0;
-        for (JsonElement element : views) {
-            if (out.size() >= max || !element.isJsonObject()) {
-                break;
-            }
-            JsonObject o = element.getAsJsonObject();
-            try {
-                double x = Json.dbl(o, "x", cx);
-                double y = Json.dbl(o, "y", cy + 6);
-                double z = Json.dbl(o, "z", cz);
-                // 只允许在选区附近活动，避免 AI 把相机放到世界另一端
-                x = clamp(x, cx - limit, cx + limit);
-                y = clamp(y, bounds.minY() - 8.0, bounds.maxY() + limit);
-                z = clamp(z, cz - limit, cz + limit);
-                float yaw = (float) Json.dbl(o, "yaw", 0);
-                float pitch = (float) Json.dbl(o, "pitch", 12);
-                String reason = Json.str(o, "reason", "AI 追加视角");
-                out.add(new CameraPose("ai" + (out.size() + 1), "AI 自由视角 " + (out.size() + 1),
-                        x, y, z, yaw, pitch, reason));
-            } catch (Exception ignored) {
-                // 单条非法视角不影响其它
-            }
-        }
-        return out;
-    }
-
-    private static double clamp(double value, double lo, double hi) {
-        return Math.max(lo, Math.min(hi, value));
-    }
 }

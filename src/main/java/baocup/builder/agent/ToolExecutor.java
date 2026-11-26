@@ -15,19 +15,19 @@ import baocup.builder.util.Bounds;
 import baocup.builder.util.Json;
 
 /**
- * Agent 工具的执行器。模型调用工具 → 这里编译成体素操作 / 状态查询 / 拍照 → 结构化结果回执。
+ * 建造工具的执行器。外部 Agent 经 MCP 调用工具 → 这里编译成体素操作 / 状态查询 / 拍照 → 结构化结果回执。
  *
  * 坐标纪律：所有坐标都是绝对世界整数坐标；越界、非法 id 一律拒绝并逐条回报；
- * 每次写入都回执真正落地的坐标范围与当前总格数，模型可以随时用 read_state 核对。
+ * 每次写入都回执真正落地的坐标范围与当前总格数，外部 Agent 可以随时用 read_state 核对。
  */
 public final class ToolExecutor {
+    /** 一次工具调用：id 用于回执关联，arguments 是 JSON 字符串。 */
+    public record ToolCall(String id, String name, String arguments) {
+    }
+
     public static final class Outcome {
         public String result = "{}";
-        public final List<byte[]> images = new ArrayList<>();
         public final List<BuildMemory.CaptureLine> captures = new ArrayList<>();
-        public boolean finish;
-        public String summary = "";
-        public String title = "";
         public String log = "";
     }
 
@@ -36,30 +36,17 @@ public final class ToolExecutor {
     private final VoxelWorld world;
     private final Path captureDir;
     private final int version;
-    /** 外部 Agent（MCP）链路：照片只落盘，不回传图片字节。 */
-    private final boolean external;
-    private int captureCount;
     private int captureIndex;
 
     public ToolExecutor(String taskId, Bounds bounds, VoxelWorld world, Path captureDir, int version) {
-        this(taskId, bounds, world, captureDir, version, false);
-    }
-
-    public ToolExecutor(String taskId, Bounds bounds, VoxelWorld world, Path captureDir,
-                        int version, boolean external) {
         this.taskId = taskId;
         this.bounds = bounds;
         this.world = world;
         this.captureDir = captureDir;
         this.version = version;
-        this.external = external;
     }
 
-    public boolean hasCaptured() {
-        return captureCount > 0;
-    }
-
-    public Outcome execute(LlmClient.ToolCall call) {
+    public Outcome execute(ToolCall call) {
         Outcome outcome = new Outcome();
         JsonObject args;
         try {
@@ -79,7 +66,6 @@ public final class ToolExecutor {
                 case AgentTools.DRAW_SHAPE -> drawShape(args, outcome);
                 case AgentTools.REMOVE_BLOCKS -> removeBlocks(args, outcome);
                 case AgentTools.CAPTURE -> capture(args, outcome);
-                case AgentTools.FINISH_BUILD -> finish(args, outcome);
                 default -> outcome.result = error("未知工具 " + call.name());
             }
         } catch (Exception e) {
@@ -589,13 +575,8 @@ public final class ToolExecutor {
                 world.placements(), poses, captureDir,
                 BuilderConfig.VISUAL_WIDTH.getAsInt(), BuilderConfig.VISUAL_HEIGHT.getAsInt(),
                 prefix);
-        boolean visionOk = BuilderConfig.supportsVision();
-        if (visionOk) {
-            outcome.images.addAll(batch.images);
-        }
-        // 照片无论如何都会渲染并落盘；关闭图片能力时只是不把 image_url 塞进下一条消息
+        // 照片一律渲染并落盘；MCP 只回文本与绝对路径，不回传图片字节
         outcome.captures.addAll(batch.lines);
-        captureCount++;
 
         JsonArray cameraInfo = new JsonArray();
         int insideSolidCount = 0;
@@ -622,7 +603,7 @@ public final class ToolExecutor {
 
         JsonObject result = new JsonObject();
         result.addProperty("tool", "capture");
-        result.addProperty("photos", batch.images.size());
+        result.addProperty("photos", batch.lines.size());
         result.addProperty("reason", reason);
         result.addProperty("relocatedCameras", relocatedCameras);
         result.addProperty("droppedCameras", droppedCameras);
@@ -633,13 +614,8 @@ public final class ToolExecutor {
             result.addProperty("warning", insideSolidCount
                     + " 台相机落在实心方块内，建议用 read_state 找空气位置后重拍");
         }
-        String attach = external
-                ? "照片已落盘到本机（路径见 captures / localReport），MCP 只回文本、不回传图片字节；"
-                        + "环境能读本地文件时可直接打开 PNG 核对"
-                : visionOk
-                        ? "照片已作为图片附在紧接着的下一条消息里"
-                        : "图片能力已关闭（modelVision=no）：照片已落盘但不发给模型，"
-                                + "请用 read_state 与下面 localReport / cameras 文本核对建筑状态";
+        String attach = "照片已落盘到本机（路径见 photoPaths / localReport），MCP 只回文本、不回传图片字节；"
+                + "环境能读本地文件时可直接打开 PNG 核对，否则用 read_state 核对建筑状态";
         result.addProperty("note", attach
                 + "；照片只含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，"
                 + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，不要据此判断周边环境");
@@ -658,32 +634,13 @@ public final class ToolExecutor {
             }
         }
         result.add("photoPaths", photoPaths);
-        if (external) {
-            // 拍照是「这一段做完了」的自然决策点，这里直接提醒提交，避免攒到最后忘掉
-            result.addProperty("submitHint",
-                    "造型确认无误就立刻调用 submit_build 把这一段写进世界，再继续下一段；"
-                            + "不要等全部做完才提交");
-        }
+        // 拍照是「这一段做完了」的自然决策点，这里直接提醒提交，避免攒到最后忘掉
+        result.addProperty("submitHint",
+                "造型确认无误就立刻调用 submit_build 把这一段写进世界，再继续下一段；"
+                        + "不要等全部做完才提交");
         outcome.result = Json.GSON.toJson(result);
-        outcome.log = "模型拍照查看：" + batch.images.size() + " 张 / " + poses.size()
-                + " 台机位（绝对坐标由模型指定），理由「" + reason + "」";
-    }
-
-    private void finish(JsonObject args, Outcome outcome) {
-        if (captureCount == 0) {
-            outcome.result = error("还没拍过照。请先调用 capture 看图确认造型、比例与遮挡，再调用 finish_build");
-            return;
-        }
-        outcome.finish = true;
-        outcome.summary = Json.str(args, "summary", "");
-        outcome.title = Json.str(args, "title", "");
-        JsonObject result = new JsonObject();
-        result.addProperty("accepted", true);
-        result.addProperty("totalBlocks", world.realSize());
-        result.addProperty("captures", captureCount);
-        result.addProperty("message", "建造完成，正在归档版本");
-        outcome.result = Json.GSON.toJson(result);
-        outcome.log = "模型宣布建造完成：" + outcome.summary;
+        outcome.log = "拍照查看：" + batch.lines.size() + " 张 / " + poses.size()
+                + " 台机位（绝对坐标由外部 Agent 指定），理由「" + reason + "」";
     }
 
     // ------------------------------------------------------------------

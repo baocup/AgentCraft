@@ -515,8 +515,7 @@ public final class BlockIndex {
         return out;
     }
 
-    /** 供给 LLM 的极简单行描述，避免把完整 JSON 塞进提示词。 */
-    /** 候选方块说明必须完整带上物理特性，让模型知道沙子/沙砾会掉落。 */
+    /** 候选方块的极简单行描述，完整带上物理特性，让外部 Agent 知道沙子/沙砾会掉落。 */
     public static String compactLine(BlockInfo info) {
         String desc = info.desc == null ? "" : info.desc;
         String physics = (info.physics == null || info.physics.isBlank())
@@ -533,20 +532,6 @@ public final class BlockIndex {
             lines.add(compactLine(info));
         }
         return lines;
-    }
-
-    /** 从索引里挑一个安全的替代方块，用于 LLM 输出非法 id 时兜底。 */
-    public String fallbackMaterial(String wanted) {
-        BlockInfo info = get(wanted);
-        if (info != null && info.buildable && isValid(info.id)) {
-            return info.id;
-        }
-        for (String id : ALWAYS) {
-            if (isValid(id)) {
-                return id;
-            }
-        }
-        return "minecraft:stone_bricks";
     }
 
 }

@@ -8,7 +8,7 @@
 
 **整条链路不调用任何 LLM API**：没有 API Key、没有 token 费用、没有模型超时。决策与几何全部由外部 Agent 输出，客户端只做几何编译、坐标校验、离屏渲染，最后把方块通过 `C2SCommit` 分批提交给服务端写入世界。
 
-游戏里有两条完全分开的链路：**建造指令**给游戏内 LLM Agent 用（与本技能无关）；**外部建造手杖**（`external_build_wand`）给外部 Agent 用，GUI 武装后左键选坐标（默认不选点）、右键只看外部动作日志，不消耗任何游戏内模型 token。
+游戏里只有一个建造物品：**外部建造手杖**（`external_build_wand`）。GUI 武装后左键选坐标（默认不选点）、右键只看外部动作日志。模组本身不内置模型，因此没有任何游戏内 token 消耗。
 
 ## 快速开始
 
@@ -37,8 +37,9 @@
 
 ## 工具一览
 
-共 24 个，按用途分组：
+共 32 个，按用途分组：
 
+- **多 Agent / 认领**：`agent_register`、`agent_heartbeat`、`agent_leave`、`list_agents`、`claim_bounds`、`renew_claim`、`release_claim`、`list_claims`
 - **入口 / 范围**：`get_context`、`request_bounds`
 - **区域 / 禁建区**：`list_regions`、`create_region`、`update_region`、`focus_region`、`delete_region`、`list_forbidden_zones`、`create_forbidden`、`delete_forbidden`
 - **地形 / 状态**：`survey_terrain`、`read_world`、`read_state`、`get_build_status`
@@ -46,7 +47,17 @@
 - **校验 / 预览**：`validate_build`、`capture`
 - **版本 / 提交**：`resume`、`list_versions`、`revert`、`submit_build`
 
-**没有任何工具接受 `taskId`**：它们永远作用在"玩家当前手持的那根手杖"上。早期服务端版的那套工具已全部移除，现在是上面这 24 个。
+**没有任何工具接受 `taskId`**：多 Agent 并行时每个调用带 `agent_register` 返回的 `agentId`，路由到该 Agent 独占的任务；不带 `agentId` 则作用在"玩家当前手持的那根手杖"上（单人旧链路，行为不变）。早期服务端版的那套工具已全部移除，现在是上面这 32 个。
+
+### 多 Agent 并行：认领、排队、公平写入
+
+同一个 MCP 端点可同时服务任意多个 Agent，**数量不设上限**。`agent_register` 给每个 Agent 一个专属 taskId，于是各有独立的局部体素世界、区域树、聚焦区、提交队列与截图目录，互不踩踏。
+
+- **选区认领**：`claim_bounds` 认领空间并设为根建造区。同维度内 ACTIVE 认领的包围盒**互不相交**，这是"两个 Agent 不会写同一格"的硬保证；提交前还会再校验一次重叠。
+- **排队**：空间被占时传 `wait=true` 进入 WAITING，按**先到先得**晋升；排队期间 `submit_build` 被拒绝。`list_claims` 看全局占用与位次。
+- **租约**：默认 300 秒（配置 `claimLeaseSeconds`），靠 `agent_heartbeat` / `renew_claim` 续租。服务端每秒巡检，到期自动释放并晋升排队者 —— 崩掉的 Agent 不会永久霸占选区。
+- **公平写入**：全服每 tick 总预算 `globalBlocksPerTick`（默认 4096）在所有有活的提交队列间均分；单 Agent 时仍按 `blocksPerTick` 写入。Agent 越多每份越小，但人人有份，不会饿死后来者，也不会写爆服务端。
+- **接力协作**：认领是空间独占的，合作建一栋楼用接力 —— A 建完 `submit_build` 等 `done` 后 `release_claim`，早已排队的 B 自动晋升，`resume` 载入 A 的成果继续建。或把建筑拆成互不重叠的分区并行施工。
 
 ### 地形勘测：让建筑与地形结合
 
@@ -85,17 +96,19 @@ mcpToken     = ""          # 留空不校验；填了客户端需带 Authorizati
 mcpToolTimeoutSeconds = 120  # 单个工具调用最长等待
 
 [build]
-blocksPerTick = 512        # 服务端每 tick 写入上限，提交后按这个速度落地
-```
+blocksPerTick = 512        # 单个提交队列每 tick 写入上限，提交后按这个速度落地
 
-同段的 `mcpBoundsTimeoutSeconds` / `mcpBoundsWaitSeconds` 是早期服务端坐标授权链路的遗留项，客户端链路已不再使用，保持默认即可。
+[mcp]
+claimLeaseSeconds   = 300   # 认领租约，到期自动释放空间
+globalBlocksPerTick = 4096  # 全服每 tick 写入总预算，在各队列间公平轮转
+```
 
 ## 选区（重点）
 
 - **选区完全由玩家用手杖决定**：手持默认不选点，需在 GUI 点「选根区/选子区/选禁建区」（或区域行「子区」）武装后左键两点设定起终点，第二点落下自动退出；`get_context` 读到的 `bounds` 就是 Agent 能写的全部空间。
 - **选区三种确定方式**：玩家 GUI 武装后左键两点、玩家在 GUI 手动输入坐标、或 Agent 调用 `request_bounds` 自主设定（会写回手杖并立即生效，不需要额外确认）。
 - 写入超出 `bounds`、`y` 越界或方块 id 非法的条目会被逐条拒绝，回执里给出 `rejected` 计数与前 10 条样例，不会静默改世界。
-- 外部手杖的选区没有体积上限；`maxSelectionVolume`（默认 10 亿格）只约束游戏内 Agent 链路。
+- 手杖选区没有体积上限；单次工具调用的写入量由 `agentMaxBlocksPerCall` / `agentMaxCellsPerCall` 约束。
 
 ## 打包为插件（DeepSeek Harness）
 

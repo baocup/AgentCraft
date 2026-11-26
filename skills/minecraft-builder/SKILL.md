@@ -49,13 +49,14 @@ url = "http://127.0.0.1:8765/mcp"
 
 ## 铁律
 
-1. **所有工具都没有 `taskId` 参数。** 工具永远作用在玩家当前手持的外部建造手杖绑定的任务上。玩家放下手杖或换手持物，调用会报错。需要换任务就让玩家换手杖。
+1. **用 `agentId` 指明你是谁，不要传 `taskId`。** 多 Agent 并行时，先 `agent_register` 取得 `agentId`，此后**每个工具调用都带上它**；每个 Agent 独占一个任务，各有独立的局部世界、区域树、聚焦区与提交队列。不带 `agentId` 则回退到单人旧链路：作用于玩家当前手持手杖的任务，玩家放下手杖就会报错。
 2. **坐标是绝对世界整数坐标**，与 `get_context` / `read_state` / `survey_terrain` / `read_world` 返回一致。不要用相对坐标，也不要按“建筑中心”猜。
 3. **先聚焦，再建模；先提交，再切区。** 超大工程必须拆成细分区；每次只在一个区域里建模、校验、提交。跨区混写会被服务端拒绝。**切换聚焦会卸载旧区的本地会话**，未提交的建模会丢失，所以有未提交增量时 `focus_region / create_region(focus=true) / delete_region` 会被拒绝——必须先 `submit_build`。
 4. **本地世界只装当前区域的方块。** 客户端不会自动把世界里已有建筑读进来；需要已有成果时先 `resume`（按区域分页恢复）。`resume` 优先读 `submit_build` 归档的方块图，无归档时回退扫描真实世界。
 5. **建模只在客户端，`submit_build` 才是放进世界。** 每轮工具回执带 `localOnly:true`。提交只发增量变化，本地会话保留，可继续加建。
 6. **地形不要猜，先勘测再规划。** `get_context` 的 `groundY / groundSamples` 只是几个采样点，不足以规划。动工前必须 `survey_terrain` 读懂选区原始地形（高度图、坡度、水域/植被/既有建筑、可建台地与挖填土方），据此决定建筑如何与地形结合；需要逐格原始方块时再用 `read_world`。
 7. **提交前必须 `validate_build`。** 发现越界、禁建区、包围盒偏差、对称错误、连通分量异常时先修正，不要直接提交。
+8. **先认领空间，再动工；建完就释放。** `claim_bounds` 拿到 ACTIVE 认领后才能建模与提交；空间被占就 `wait=true` 排队，别硬挤。建造期间每 30~60 秒 `agent_heartbeat` 续租，**租约到期认领会被自动回收**。一个区域建完立刻 `release_claim`，把空间让给排队者。
 
 ## 稳定生成方案（必须遵守）
 
@@ -94,14 +95,22 @@ url = "http://127.0.0.1:8765/mcp"
    - `update_region` 更新 `status / progress`。
    - **建完一区再切下一区**，顺序不能颠倒：`submit_build` → `get_build_status` 等到 `done=true` → `update_region` 标 `DONE/100` → `focus_region` 切下一区（或 `root=true` 先退出聚焦）。详见「区域推进」。
 7. **断点续建**
-   - 客户端重启后本地体素丢失。重新手持手杖，`focus_region` 到目标区域，再 `resume` 分页恢复，然后继续加建。
+   - 客户端重启后本地体素与 Agent 身份都丢失。单人链路重新手持手杖；多 Agent 重新 `agent_register`（可传原 `taskId` 复用任务）并 `claim_bounds` 重新认领。然后 `focus_region` 到目标区域，`resume` 分页恢复，继续加建。
 
 ## 工具
 
 | 工具 | 说明 |
 | --- | --- |
-| `get_context` | 入口：任务、根区、当前聚焦区、地表采样、本地累计与待提交增量 |
-| `request_bounds` | 设定根建造范围，无体积上限；有未提交增量时会拒绝 |
+| `agent_register` | 注册 Agent，取得 `agentId` 与专属 taskId；数量不设上限，可传 `taskId` 独占复用已有任务 |
+| `agent_heartbeat` | 心跳：刷新活跃时间并顺带续租认领，建议 30~60 秒一次 |
+| `agent_leave` | 注销：释放全部认领并晋升排队者、清本地会话；有未提交改动需 `force=true` |
+| `list_agents` | 列出在线 Agent：taskId / claimId / 空闲秒数 / 本地格数 / 是否有未提交改动 |
+| `claim_bounds` | 认领空间并设为根建造区；ACTIVE 包围盒互不相交，被占可 `wait=true` 排队 |
+| `renew_claim` | 续租认领，返回 `state / queuePosition / leaseSecondsLeft` |
+| `release_claim` | 释放认领并立即晋升排队者；已提交方块保留在世界 |
+| `list_claims` | 全局认领与排队情况：bounds / state / 位次 / 租约剩余 |
+| `get_context` | 入口：任务、根区、当前聚焦区、地表采样、本地累计与待提交增量；带 `agentId` 读自己的任务 |
+| `request_bounds` | 设定根建造范围，无体积上限；有未提交增量时会拒绝。带 `agentId` 时等价于 `claim_bounds` |
 | `list_regions` | 列出根区与所有递归细分区，返回 `activeRegionId` |
 | `create_region` | 在父区域内创建细分区；`bounds` 必须完整位于父区域 |
 | `update_region` | 更新名称、描述、状态、进度；也可调整非根区域边界 |
@@ -126,6 +135,47 @@ url = "http://127.0.0.1:8765/mcp"
 | `submit_build` | 只提交相对上次的变化，可选 `summary` |
 
 `tools/list` 返回权威参数 schema，以它为准。所有工具回执都是扁平 JSON，没有 `{"result": ...}` 包装。
+
+## 多 Agent 并行建造
+
+同一个 MCP 端点可同时服务**任意多个** Agent，数量不设上限。隔离单位是任务（taskId）：`agent_register` 给每个 Agent 分配一个专属任务，于是各有独立的局部体素世界、区域树、聚焦区、提交队列与截图目录，互不踩踏。所有 Agent 的方块都经由同一个玩家连接写入世界。
+
+**每个 Agent 的标准流程**（每一步都要带 `agentId`）
+
+```json
+{"name":"agent_register","arguments":{"name":"地基组"}}
+{"name":"claim_bounds","arguments":{"agentId":"<上一步返回>","bounds":[0,64,0,31,96,31],"wait":true}}
+{"name":"survey_terrain","arguments":{"agentId":"...","root":true}}
+{"name":"place_blocks","arguments":{"agentId":"...","blocks":[]}}
+{"name":"validate_build","arguments":{"agentId":"..."}}
+{"name":"submit_build","arguments":{"agentId":"..."}}
+{"name":"agent_heartbeat","arguments":{"agentId":"..."}}
+{"name":"release_claim","arguments":{"agentId":"..."}}
+{"name":"agent_leave","arguments":{"agentId":"..."}}
+```
+
+**选区认领与排队**
+
+- 同一维度内 **ACTIVE 认领的包围盒互不相交** —— 这是「两个 Agent 不会写同一格」的硬保证。
+- 空间被占时 `claim_bounds` 直接失败并回 `conflicts`（占用者名单）；传 `wait=true` 则进入 WAITING 排队，按**先到先得**晋升。**排队期间 `submit_build` 会被拒绝。**
+- 认领带**租约**（默认 300 秒，配置 `claimLeaseSeconds`）。必须周期性 `agent_heartbeat` 或 `renew_claim` 续租；到期未续租，服务端每秒巡检自动释放，空间立刻让给排队者 —— 崩掉的 Agent 不会永久霸占选区。
+- `release_claim` 主动让出空间并立即晋升排队者；`list_claims` 看全局占用与排队位次。
+- 已提交到世界的方块**不会**因释放认领而消失。接手的 Agent `resume` 载入即可继续建。
+
+**写入排队与公平调度**
+
+- 每个任务一条提交队列，服务端逐 tick 写入；同一队列不能混合区域。
+- 全服每 tick 有总预算 `globalBlocksPerTick`（默认 4096），在所有有活的队列间**均分**；单 Agent 时仍按 `blocksPerTick` 写入，行为不变。Agent 越多每份越小，但**人人有份，不会饿死后来者**，也不会 N 个 Agent 各写满预算把服务端写爆。
+
+**协作同一栋建筑**
+
+认领是空间独占的，多个 Agent 不能同时写同一块空间。合作建一栋楼用**接力**：A 认领并建完地基 → `submit_build` 等 `done` → `release_claim`；B 早已 `wait=true` 排在同一 bounds 上，自动晋升 ACTIVE → `resume` 载入 A 的成果 → 接着建墙体。也可以把建筑拆成**互不重叠**的分区，各 Agent 同时认领各自分区并行施工。
+
+**注意**
+
+- `agent_register` 传 `taskId` 可独占复用手杖已建立的任务；已被别的 Agent 占用则拒绝。复用模式下玩家 GUI 仍能改聚焦区，需自行协调。
+- Agent 任务**不继承**玩家手杖选区，必须 `claim_bounds` 明确认领后才能建模。
+- 客户端退出 / 玩家掉线时所有 Agent 身份清空，服务端认领靠租约到期自动回收。
 
 ## 区域推进：建完一区，主动切下一区
 
@@ -278,7 +328,14 @@ url = "http://127.0.0.1:8765/mcp"
 | --- | --- |
 | 连不上 | 游戏没开、`mcpEnabled=false`、端口被占；看日志，冲突改 `mcpPort` |
 | 401 | 配了 `mcpToken` 但没带 Bearer |
-| 请手持外部建造手杖 | 玩家没拿手杖 / 换手了 |
+| 请手持外部建造手杖 | 没带 `agentId` 且玩家没拿手杖；多 Agent 请先 `agent_register` |
+| 未知 agentId | 身份表里没有（客户端重启会清空）；重新 `agent_register`，或 `list_agents` 查在线 Agent |
+| 本 Agent 还没有认领选区 | 先 `claim_bounds`；被占传 `wait=true` 排队 |
+| 空间已被 N 个认领占用 | 看 `conflicts` 占用者；改不重叠的 bounds，或 `wait=true` 排队 |
+| 认领仍在排队第 N 位 | 还没轮到你的空间；`renew_claim` 续租并轮询 `state` 变 ACTIVE |
+| 没有可续租的认领 | 租约到期已被回收；重新 `claim_bounds`（可能需要排队） |
+| 与 Agent X 的 ACTIVE 认领重叠 | 别的 Agent 正占着这块空间；改区域或等对方 `release_claim` |
+| 任务已被 Agent X 独占 | 一个 Agent 独占一个任务；留空 `taskId` 新建自己的任务 |
 | 物品还没有选区 | GUI 点「选根区」武装后左键两点 / GUI 输入坐标 / `request_bounds` |
 | 区域外拦截 | 建模超出当前聚焦区；`focus_region` 或调整区域边界 |
 | 还有未提交的建模改动 | 切聚焦/建区/删区/改选区会卸载本地会话；先 `submit_build` 并等 `done`，确要放弃才 `force=true` |

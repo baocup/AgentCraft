@@ -4,7 +4,11 @@ Turns the bundled [`minecraft-builder`](./skills/minecraft-builder/SKILL.md) ski
 DeepSeek Harness bundle: one plugin row registers the skill and contributes the running Minecraft
 client's local MCP server to the harness, so the agent gets both the instructions and the tools
 (`mcp__minecraft_builder__get_context`, `…__draw_shape`, `…__validate_build`, `…__submit_build`, and
-the rest of the 24 builder tools).
+the rest of the 32 builder tools, including the multi-agent ones: `agent_register`, `claim_bounds`,
+`renew_claim`, `release_claim`, `list_claims`, `list_agents`). Several agents can build at the same
+time through one endpoint: each registers its own `agentId`, claims a non-overlapping region, and
+queues (`wait=true`) when the space is taken. Claims carry a lease, so a crashed agent never holds
+a region forever.
 
 ## What it adds
 

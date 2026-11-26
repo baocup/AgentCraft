@@ -1,19 +1,17 @@
 package baocup.builder.agent;
 
 import java.util.List;
-import java.util.Map;
 
 import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import baocup.builder.util.Json;
 
 /**
- * Agent 的工具清单（OpenAI function calling 的 tools 数组）。
+ * 本地建造工具清单（MCP tools/list 的 inputSchema 形式）。
  *
  * 借鉴 3D-GPT / LL3M「几何即代码」与 MineBench「voxel.exec 工具模式」：
- * 模型不再填固定形状表，而是用数学谓词表达式、几何快捷原语或直接体素列表描述形状；
+ * 外部 Agent 不填固定形状表，而是用数学谓词表达式、几何快捷原语或直接体素列表描述形状；
  * 本地只负责把这些编译成「哪些方块放在哪里」。
  */
 public final class AgentTools {
@@ -23,18 +21,15 @@ public final class AgentTools {
     public static final String DRAW_SHAPE = "draw_shape";
     public static final String REMOVE_BLOCKS = "remove_blocks";
     public static final String CAPTURE = "capture";
-    public static final String FINISH_BUILD = "finish_build";
 
     public record Tool(String name, String description, String parameterSchema) {
+        /** MCP 工具描述：name / description / inputSchema，保留完整 JSON Schema 约束。 */
         public JsonObject toJson() {
-            JsonObject wrapper = new JsonObject();
-            wrapper.addProperty("type", "function");
-            JsonObject function = new JsonObject();
-            function.addProperty("name", name);
-            function.addProperty("description", description);
-            function.add("parameters", Json.GSON.fromJson(parameterSchema, JsonObject.class));
-            wrapper.add("function", function);
-            return wrapper;
+            JsonObject tool = new JsonObject();
+            tool.addProperty("name", name);
+            tool.addProperty("description", description);
+            tool.add("inputSchema", Json.GSON.fromJson(parameterSchema, JsonObject.class));
+            return tool;
         }
     }
 
@@ -174,8 +169,9 @@ public final class AgentTools {
 
                     照片是软件离屏渲染：只包含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，
                     真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，严禁据此判断周边环境。
-                    若通过 modelVision=no 关闭了图片能力，照片仍会落盘，但回执改为文字说明与本地渲染统计，
-                    此时请用 read_state 核对建筑状态，不要反复等待照片。
+                    MCP 只回文本、不回传图片字节：照片一律落盘，回执给 captureDir 与 photoPaths
+                    （可直接读取的绝对路径）与 localReport 统计。环境能读本地文件时请自行打开 PNG 核对，
+                    否则用 read_state 核对建筑状态，不要反复等待照片。
                     建议大形体搭完拍一次、室内搭完放相机进去拍一次、修正后再整体拍一次。
                     """, """
                     {"type":"object","properties":{
@@ -200,79 +196,21 @@ public final class AgentTools {
                         "description":"正交时整幅画面覆盖的世界格数（垂直方向），留空按建筑大小自动推断"},
                       "groundGrid":{"type":"boolean",
                         "description":"占位地面是否画明显格线，默认 true；俯视时用它判断地面有没有铺满"},
-                      "maxCameras":{"type":"integer","description":"最多拍几台，默认按 visionMaxImages"},
+                      "maxCameras":{"type":"integer","description":"最多拍几台，默认 8"},
                       "reason":{"type":"string","description":"这次拍照的整体目的"}
                     },"required":[]}
-                    """),
-            new Tool(FINISH_BUILD, """
-                    宣布建造完成并归档版本。调用前必须至少用过一次 capture 看图确认；
-                    若还没拍照，本工具会拒绝并提示你先拍照。归档会写入完整方块图与统计。
-                    """, """
-                    {"type":"object","properties":{
-                      "summary":{"type":"string","description":"最终成果说明，会写入记忆"},
-                      "title":{"type":"string","description":"建筑名"}
-                    },"required":["summary"]}
                     """));
 
-    /** 默认用兼容模式；端点确认支持完整 JSON Schema 时可传 false。 */
+    /**
+     * MCP tools/list 用的工具数组。保留完整 JSON Schema 约束（enum / minItems / maximum 等），
+     * 参数合法性另由 ToolExecutor 逐条校验并回报，不靠删约束来迁就某个模型端点。
+     */
     public static JsonArray definitions() {
-        return definitions(true);
-    }
-
-    public static JsonArray definitions(boolean compat) {
         JsonArray array = new JsonArray();
         for (Tool tool : ALL) {
-            JsonObject wrapper = tool.toJson();
-            if (compat) {
-                JsonObject function = wrapper.getAsJsonObject("function");
-                JsonObject parameters = function == null ? null
-                        : function.getAsJsonObject("parameters");
-                if (parameters != null) {
-                    simplifySchema(parameters);
-                }
-            }
-            array.add(wrapper);
+            array.add(tool.toJson());
         }
         return array;
-    }
-
-    /** 这些约束关键字在 Qwen / DashScope 兼容层常被判为 invalid_parameter_error。 */
-    private static final List<String> REMOVED_SCHEMA_KEYS = List.of(
-            "enum", "minItems", "maxItems", "minimum", "maximum",
-            "minLength", "maxLength", "pattern", "additionalProperties",
-            "format", "default", "exclusiveMinimum", "exclusiveMaximum");
-
-    /**
-     * 只保留各端点都接受的 JSON Schema 关键字（type / properties / required / description / items）。
-     * enum 的可选值先写进 description 再删除，语义不丢；参数合法性本来就由本地 ToolExecutor 校验。
-     */
-    private static void simplifySchema(JsonObject schema) {
-        JsonElement allowed = schema.get("enum");
-        if (allowed != null && allowed.isJsonArray()) {
-            String description = Json.str(schema, "description", "");
-            String values = allowed.getAsJsonArray().toString();
-            schema.addProperty("description", description.isBlank()
-                    ? "可选值：" + values : description + "；可选值：" + values);
-        }
-        for (String key : REMOVED_SCHEMA_KEYS) {
-            schema.remove(key);
-        }
-        JsonArray required = schema.getAsJsonArray("required");
-        if (required != null && required.isEmpty()) {
-            schema.remove("required");
-        }
-        JsonObject properties = schema.getAsJsonObject("properties");
-        if (properties != null) {
-            for (Map.Entry<String, JsonElement> entry : properties.entrySet()) {
-                if (entry.getValue().isJsonObject()) {
-                    simplifySchema(entry.getValue().getAsJsonObject());
-                }
-            }
-        }
-        JsonElement items = schema.get("items");
-        if (items != null && items.isJsonObject()) {
-            simplifySchema(items.getAsJsonObject());
-        }
     }
 
     private AgentTools() {

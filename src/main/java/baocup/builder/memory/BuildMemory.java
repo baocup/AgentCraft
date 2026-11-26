@@ -5,10 +5,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import baocup.builder.agent.CrossCheckResult;
-import baocup.builder.agent.Placement;
-import baocup.builder.agent.SceneFact;
-import baocup.builder.agent.SceneSemantic;
 import baocup.builder.util.Bounds;
 
 /**
@@ -38,43 +34,17 @@ public final class BuildMemory {
     public String userBrief = "";
     public String notes = "";
 
-    /** 结构化的当前方案（参数化 zone，不含逐方块数据，保证提示词很小）。 */
-    public String currentPlanJson = "";
-    /** Plan 对话模式产出的「可读文字建造计划」，不是建造指令 / JSON。 */
-    public String planDocument = "";
-    public boolean planMode;
-
     public int version;
-    public int modelCalls;
-    public long promptTokens;
-    public long completionTokens;
     public long blocksPlacedTotal;
     public long createdAt = System.currentTimeMillis();
     public long updatedAt = System.currentTimeMillis();
 
     public List<Instruction> instructions = new ArrayList<>();
-    public List<ChatLine> chat = new ArrayList<>();
     public List<LogLine> logs = new ArrayList<>();
     public List<VersionLine> versions = new ArrayList<>();
-    public List<ZoneLine> zones = new ArrayList<>();
     public Map<String, Integer> materials = new LinkedHashMap<>();
-    /** 当前版本的实体放置清单（不进方块图 diff），用于差量删除与重启恢复。 */
-    public List<Placement> entities = new ArrayList<>();
-    /** 独立虚拟相机拍摄的照片元数据（PNG 落在 captures/ 目录）。 */
+    /** 外部 Agent 拍照落盘的照片元数据（PNG 落在 captures/ 目录）。 */
     public List<CaptureLine> captures = new ArrayList<>();
-    /** 视觉模型对照片的完整观察报告，不做截断。 */
-    public String visualReport = "";
-    /** 视觉模型发现的问题清单。 */
-    public List<String> visualIssues = new ArrayList<>();
-    /** 世界里已放置的相机标记实体 UUID，便于重拍时幂等移除。 */
-    public List<String> cameraMarkers = new ArrayList<>();
-
-    /** 结构化事实层：独立文件持久化，不重复写进 tasks/*.json。 */
-    public transient SceneFact fact;
-    /** LLM 语义场景图：独立文件持久化。 */
-    public transient SceneSemantic semantic;
-    /** 事实层与语义层的互校结果：独立文件持久化。 */
-    public transient CrossCheckResult crossCheck;
 
     /** 不参与序列化：仅用于决定是否要把状态推送给客户端 / 落盘。 */
     public transient boolean dirty = true;
@@ -85,7 +55,6 @@ public final class BuildMemory {
         public String text = "";
         public int version;
         public int blocks;
-        public int modelCalls;
 
         public Instruction() {
         }
@@ -93,21 +62,6 @@ public final class BuildMemory {
         public Instruction(String mode, String text) {
             this.ts = System.currentTimeMillis();
             this.mode = mode;
-            this.text = text;
-        }
-    }
-
-    public static final class ChatLine {
-        public long ts;
-        public String role = "";
-        public String text = "";
-
-        public ChatLine() {
-        }
-
-        public ChatLine(String role, String text) {
-            this.ts = System.currentTimeMillis();
-            this.role = role;
             this.text = text;
         }
     }
@@ -153,18 +107,6 @@ public final class BuildMemory {
         public long ts;
 
         public CaptureLine() {
-        }
-    }
-
-    public static final class ZoneLine {
-        public String id = "";
-        public String op = "";
-        public String name = "";
-        public String shape = "";
-        public String box = "";
-        public String material = "";
-
-        public ZoneLine() {
         }
     }
 
@@ -253,16 +195,10 @@ public final class BuildMemory {
         dirty = true;
     }
 
-    /** 过程输出全量保留：深度思考、阶段日志、互校差异都不按字符数或条数淘汰。 */
+    /** 过程输出全量保留：提交批次、拍照报告、拒绝原因都不按字符数或条数淘汰。 */
     public void addLog(String stage, String level, String text) {
         logs.add(new LogLine(stage, level, text));
         this.stage = stage;
-        dirty = true;
-    }
-
-    /** 对话历史全量保留，模型每一轮回复都不丢。 */
-    public void addChat(String role, String text) {
-        chat.add(new ChatLine(role, text));
         dirty = true;
     }
 
