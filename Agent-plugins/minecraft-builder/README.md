@@ -4,18 +4,26 @@ Turns the bundled [`minecraft-builder`](./skills/minecraft-builder/SKILL.md) ski
 DeepSeek Harness bundle: one plugin row registers the skill and contributes the running Minecraft
 client's local MCP server to the harness, so the agent gets both the instructions and the tools
 (`mcp__minecraft_builder__get_context`, `…__draw_shape`, `…__validate_build`, `…__submit_build`, and
-the rest of the 32 builder tools, including the multi-agent ones: `agent_register`, `claim_bounds`,
-`renew_claim`, `release_claim`, `list_claims`, `list_agents`). Several agents can build at the same
-time through one endpoint: each registers its own `agentId`, claims a non-overlapping region, and
-queues (`wait=true`) when the space is taken. Claims carry a lease, so a crashed agent never holds
-a region forever.
+the rest of the 40 builder tools, including the multi-agent ones: `agent_register`, `claim_bounds`,
+`renew_claim`, `release_claim`, `list_claims`, `list_agents`, and the lead-agent acceptance tool
+`review_build`). Several agents can build at the same time through one endpoint: each registers its
+own `agentId`, claims a non-overlapping region, and queues (`wait=true`) when the space is taken.
+Claims carry a lease, so a crashed agent never holds a region forever.
+
+**Multi-agent builds must partition.** With two or more registered agents, modeling directly in the
+root region is rejected: each agent must `create_region` a non-overlapping sub-region and
+`focus_region` it before building (`limits.requireSubregionsMultiAgent`, default on; single-agent and
+wand paths are unaffected). When every sub-region is submitted, the lead agent runs `review_build` to
+check neighbour seams, height misalignment and build quality across regions; it returns per-region
+stats, seam samples with fixable coordinates, and a `pass` flag with actionable advice. The build is
+only accepted once `pass=true`.
 
 ## What it adds
 
 - **Skill `minecraft-builder`** — the full instruction body from
   [`SKILL.md`](./skills/minecraft-builder/SKILL.md), with `examples/` as its resource directory. The
-  catalog copy (name, description, when-to-use) is parsed from that file's frontmatter, so the
-  bundled skill and the game project's skill folder stay identical.
+  catalog copy (name, description, when-to-use) is parsed from that file's frontmatter. This bundled
+  folder is the single source of truth for the skill; edit it here and reload the plugin.
 - **MCP server `minecraft_builder`** — registered with the harness MCP manager on
   `http://127.0.0.1:8765/mcp` (Streamable HTTP), the endpoint the game client opens on
   `127.0.0.1:8765`. The manager owns reconnects, so closing the game keeps the skill and retries the

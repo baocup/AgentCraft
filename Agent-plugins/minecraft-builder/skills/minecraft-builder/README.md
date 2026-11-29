@@ -30,24 +30,34 @@
 | --- | --- |
 | `SKILL.md` | 给外部 Agent 的完整技能说明（连接方式、根区/细分区/禁建区、铁律、工具、形状表达式、拍照局限） |
 | `examples/01_handshake.json` | MCP 握手与 `tools/list` 的请求示例 |
-| `examples/02_build_house.json` | 一轮完整建造的批量 `tools/call` 示例 |
+| `examples/02_build_house.json` | 一轮完整建造的批量 `tools/call` 示例（单人链路） |
+| `examples/03_multi_agent_partition.json` | 多 Agent 分区施工 + 主 Agent `review_build` 验收的批量 `tools/call` 示例 |
 | `README.md` | 本文件 |
 
 参数 schema 不在本地文件里：`tools/list` 返回的就是权威定义，与代码里的 `AgentTools` + `ClientBuildHost` 同步。
 
 ## 工具一览
 
-共 32 个，按用途分组：
+共 40 个，按用途分组：
 
 - **多 Agent / 认领**：`agent_register`、`agent_heartbeat`、`agent_leave`、`list_agents`、`claim_bounds`、`renew_claim`、`release_claim`、`list_claims`
 - **入口 / 范围**：`get_context`、`request_bounds`
 - **区域 / 禁建区**：`list_regions`、`create_region`、`update_region`、`focus_region`、`delete_region`、`list_forbidden_zones`、`create_forbidden`、`delete_forbidden`
-- **地形 / 状态**：`survey_terrain`、`read_world`、`read_state`、`get_build_status`
-- **建模**：`list_materials`、`place_blocks`、`draw_shape`、`remove_blocks`
-- **校验 / 预览**：`validate_build`、`capture`
-- **版本 / 提交**：`resume`、`list_versions`、`revert`、`submit_build`
+- **地形 / 状态**：`survey_terrain`、`ground_columns`、`load_world`、`read_world`、`read_state`、`get_build_status`
+- **建模**：`list_materials`、`place_blocks`、`draw_shape`、`remove_blocks`、`build_component`
+- **校验 / 预览 / 验收**：`validate_build`、`capture`、`review_build`
+- **版本 / 提交 / 恢复**：`resume`、`list_versions`、`revert`、`submit_build`、`submit_admission`、`replay_intents`、`clear_local`、`reconcile`
 
-**没有任何工具接受 `taskId`**：多 Agent 并行时每个调用带 `agent_register` 返回的 `agentId`，路由到该 Agent 独占的任务；不带 `agentId` 则作用在"玩家当前手持的那根手杖"上（单人旧链路，行为不变）。早期服务端版的那套工具已全部移除，现在是上面这 32 个。
+**没有任何工具接受 `taskId`**：多 Agent 并行时每个调用带 `agent_register` 返回的 `agentId`，路由到该 Agent 独占的任务；不带 `agentId` 则作用在"玩家当前手持的那根手杖"上（单人旧链路，行为不变）。早期服务端版的那套工具已全部移除，现在是上面这 40 个。
+
+新增工具要点：
+
+- `build_component`：语义构件（墙 / 屋顶 / 楼梯 / 台地 / 塔 / 拱 / 房间 / 地板），构造即正确、自动贴地闭合，记入参数化意图日志。
+- `replay_intents` / `reconcile` / `clear_local`：崩溃安全三件套——幂等重放意图日志确定性重建、对账本地与服务端差异、清空本地会话与提交基线（不动世界）。
+- `ground_columns` / `load_world`：1 格分辨率逐列地形（groundY / surface / water / tree + 土方估算）、强制加载指定区块供 resume / read_world / capture(world) 读到未加载地形。
+- `submit_admission`：提交前预检背压闸门（allowed / pendingBlocks / capacity / retryAfterMs）。
+- `review_build`：**主 Agent 验收**——跨区检查邻区衔接 / 错位 / 建造质量，返回 regions / seams（可修坐标）/ pass / advice。
+- `capture(mode=world)`：合并真实地形渲染周边环境；`remove_blocks(scope=world)`：直接清除真实世界方块（含自然地形）。
 
 ### 多 Agent 并行：认领、排队、公平写入
 
@@ -58,6 +68,20 @@
 - **租约**：默认 300 秒（配置 `claimLeaseSeconds`），靠 `agent_heartbeat` / `renew_claim` 续租。服务端每秒巡检，到期自动释放并晋升排队者 —— 崩掉的 Agent 不会永久霸占选区。
 - **公平写入**：全服每 tick 总预算 `globalBlocksPerTick`（默认 4096）在所有有活的提交队列间均分；单 Agent 时仍按 `blocksPerTick` 写入。Agent 越多每份越小，但人人有份，不会饿死后来者，也不会写爆服务端。
 - **接力协作**：认领是空间独占的，合作建一栋楼用接力 —— A 建完 `submit_build` 等 `done` 后 `release_claim`，早已排队的 B 自动晋升，`resume` 载入 A 的成果继续建。或把建筑拆成互不重叠的分区并行施工。
+
+### 多 Agent 必须分区，主 Agent 必须验收
+
+**≥2 个注册 Agent 并行时禁止直接在根区（root）建模**：`place_blocks / draw_shape / build_component / replay_intents` 聚焦在根区会被代码直接拒绝。必须先 `create_region` 划出互不重叠的子区（按结构缝切分：翼楼 / 楼层 / 塔段），`focus_region` 聚焦后再建。这是实测教训——不强制分区时所有 Agent 都图省事在根区堆方块、只靠自写脚本约束坐标，结果区域树空空如也、邻区接缝无人负责。开关 `limits.requireSubregionsMultiAgent`（默认 true）；单 Agent / 魔杖路径不受限，`force=true` 可临时绕过（不推荐）。
+
+设一个**主 Agent**统筹分区、派单、验收，其余**子 Agent**只在分到的子区施工：
+
+1. 主 Agent `claim_bounds` 认领整个工程根区 → `survey_terrain(root=true)` → 按结构缝规划互不重叠子区（可 `create_region(focus=false)` 登记作参考），子区边界在结构缝上对齐（共享墙 / 楼板标高一致）。
+2. **主 Agent `release_claim` 让出整个根区**：ACTIVE 认领互不相交，主 Agent 占着根区时子 Agent 认领子区会因重叠被拒。释放后主 Agent 保留 `agentId` 用于验收（`review_build` 读全局 ACTIVE 认领，不需主 Agent 持有认领）。
+3. 派单：每个子区的 `bounds / 标高基准 / 共用 palette` 分给一个子 Agent。子 Agent `claim_bounds` 认领**自己那个互不重叠的子区** → `create_region(focus=true)` 聚焦 → 建模 → `validate_build` → `submit_build` 等 `done` → `update_region` 标 `DONE/100`。**聚焦的必须是子区不能是 root；施工期间保持认领 ACTIVE**（每 30~60 秒 `agent_heartbeat` 续租），**不要提前 release**。
+4. **全部子区提交后主 Agent 必跑 `review_build`**：以各任务归档的建造方块为干净数据源（无地形噪声），返回 `regions[]`（builtBlocks / floatingBlocks / components / finished）与 `seams[]`（相邻区接缝：gapColumns 断开 / heightMismatchColumns 错位 / maxOffset / samples 可修坐标 / verdict），顶层 `pass=true` 才算完工。不通过就按 `advice` 派单修复（补缝 / 对齐标高 / 补支撑 / 催办），重跑直到 `pass=true`。
+5. `pass=true` 后主 Agent `capture(mode=world, view=around)` 人眼复核整体外观与邻区过渡；**确认通过后**各子 Agent 才 `release_claim` + `agent_leave`，主 Agent `agent_leave` 收尾。
+
+`review_build` 依赖各子区**已 `submit_build` 归档**且认领仍 ACTIVE（租约未过期），所以子 Agent **先验收、后释放**；验收前先 `list_claims` / `list_agents` 确认，租约快到期就 `renew_claim`，否则该区会从验收里消失。完整流程见 [`SKILL.md`](SKILL.md)「多 Agent 并行建造」，批量调用示例见 [`examples/03_multi_agent_partition.json`](examples/03_multi_agent_partition.json)。
 
 ### 地形勘测：让建筑与地形结合
 
@@ -110,14 +134,15 @@ globalBlocksPerTick = 4096  # 全服每 tick 写入总预算，在各队列间�
 - 写入超出 `bounds`、`y` 越界或方块 id 非法的条目会被逐条拒绝，回执里给出 `rejected` 计数与前 10 条样例，不会静默改世界。
 - 手杖选区没有体积上限；单次工具调用的写入量由 `agentMaxBlocksPerCall` / `agentMaxCellsPerCall` 约束。
 
-## 打包为插件（DeepSeek Harness）
+## 作为插件使用（DeepSeek Harness）
 
-本技能已打包成 DSH 插件 bundle：`Agent-plugins/minecraft-builder/`。装一行插件即同时注册本技能并接好客户端 MCP（工具命名 `mcp__minecraft_builder__<tool>`），无需再手动配技能目录与 MCP server。安装与配置见 [`Agent-plugins/minecraft-builder/README.md`](../../Agent-plugins/minecraft-builder/README.md)。其它 Agent 仍按上文手动导入本目录 + 配置 MCP。
+本技能文件夹就位于 DSH 插件 bundle `Agent-plugins/minecraft-builder/` 内（`skills/minecraft-builder/`），是技能的**唯一基准来源**。装一行插件即同时注册本技能并接好客户端 MCP（工具命名 `mcp__minecraft_builder__<tool>`），无需再手动配技能目录与 MCP server。插件安装与配置见上层 [`README.md`](../../README.md)。其它 Agent（Claude Code / Cursor / Codex 等）仍按上文手动导入本目录 + 配置 MCP。
 
 ## 多 Agent 并行
 
 - MCP 端口开在客户端，**每个客户端实例一套独立端口与独立体素世界**。想在多块地上同时建，就多开客户端并各配不同 `mcpPort`。
-- 单个客户端同一时刻只服务"当前手持手杖"对应的那一个任务；换任务靠换手杖。
+- **同一个客户端可同时服务任意多个 Agent**：每个 Agent `agent_register` 取得专属 taskId，各有独立局部世界与提交队列，经同一玩家连接写入世界；不带 `agentId` 的调用才回退到"当前手持手杖"的单人任务。
+- 多 Agent 并行**必须划分子区域**（见上文「多 Agent 必须分区，主 Agent 必须验收」），建完由主 Agent `review_build` 验收。
 - 多人服务器上只有任务所有者能提交方块，非所有者提交会被拒绝并记日志。
 
 ## 注意

@@ -57,6 +57,7 @@ url = "http://127.0.0.1:8765/mcp"
 6. **地形不要猜，先勘测再规划。** `get_context` 的 `groundY / groundSamples` 只是几个采样点，不足以规划。动工前必须 `survey_terrain` 读懂选区原始地形（高度图、坡度、水域/植被/既有建筑、可建台地与挖填土方），据此决定建筑如何与地形结合；需要逐格原始方块时再用 `read_world`。
 7. **提交前必须 `validate_build`。** 发现越界、禁建区、包围盒偏差、对称错误、连通分量异常时先修正，不要直接提交。
 8. **先认领空间，再动工；建完就释放。** `claim_bounds` 拿到 ACTIVE 认领后才能建模与提交；空间被占就 `wait=true` 排队，别硬挤。建造期间每 30~60 秒 `agent_heartbeat` 续租，**租约到期认领会被自动回收**。一个区域建完立刻 `release_claim`，把空间让给排队者。
+9. **多 Agent 必须划分子区域，主 Agent 必须验收。** ≥2 个注册 Agent 并行时**禁止直接在根区（root）建模**：`place_blocks / draw_shape / build_component / replay_intents` 聚焦在根区会被直接拒绝。必须先 `create_region` 在根区内划出**互不重叠**的子区（按结构缝切分：翼楼 / 楼层 / 塔段各自独立子区），`focus_region` 聚焦后再建模；根区只作工程总范围，由主 Agent 统筹分区。**全部子区建完后主 Agent 必须 `review_build` 验收**邻区衔接 / 错位 / 质量，`pass=true` 才算完工。单 Agent / 魔杖路径不受此限；`force=true` 可临时绕过（不推荐）。开关 `limits.requireSubregionsMultiAgent`（默认 true）。详见「多 Agent 并行建造」。
 
 ## 稳定生成方案（必须遵守）
 
@@ -131,8 +132,16 @@ url = "http://127.0.0.1:8765/mcp"
 | `place_blocks` | 放单个/一批方块；写 `minecraft:air` 即删除 |
 | `draw_shape` | 区域谓词/内置形状；支持 `vars / clone / mirror / shell` |
 | `remove_blocks` | 坐标列表、区域谓词或按类型删除 |
-| `capture` | 离屏渲染 PNG；回执给绝对路径 |
+| `capture` | 离屏渲染 PNG；回执给绝对路径；`mode=world` 合并真实地形渲染周边环境 |
 | `submit_build` | 只提交相对上次的变化，可选 `summary` |
+| `build_component` | 语义构件（墙/屋顶/楼梯/台地/塔/拱/房间/地板），构造即正确、自动贴地闭合，记入意图日志 |
+| `replay_intents` | 幂等重放本任务参数化意图日志，崩溃后确定性重建 |
+| `clear_local` | 清空本地体素会话与提交基线（不动服务端世界）；有未提交改动需 `force=true` |
+| `ground_columns` | 逐列地形查询：groundY / surface / water / tree + 土方估算（1 格分辨率） |
+| `load_world` | 强制加载指定范围区块，供 resume / read_world / capture(world) 读到未加载地形 |
+| `submit_admission` | 提交前预检背压闸门：allowed / pendingBlocks / capacity / retryAfterMs |
+| `reconcile` | 对账本地意图/体素与服务端归档/真实世界，列差异供崩溃后修复 |
+| `review_build` | **主 Agent 验收**：跨区查邻区衔接 / 错位 / 质量，返回 regions / seams（可修坐标）/ pass / advice |
 
 `tools/list` 返回权威参数 schema，以它为准。所有工具回执都是扁平 JSON，没有 `{"result": ...}` 包装。
 
@@ -146,6 +155,7 @@ url = "http://127.0.0.1:8765/mcp"
 {"name":"agent_register","arguments":{"name":"地基组"}}
 {"name":"claim_bounds","arguments":{"agentId":"<上一步返回>","bounds":[0,64,0,31,96,31],"wait":true}}
 {"name":"survey_terrain","arguments":{"agentId":"...","root":true}}
+{"name":"create_region","arguments":{"agentId":"...","name":"地基","bounds":[0,64,0,31,72,31],"focus":true}}
 {"name":"place_blocks","arguments":{"agentId":"...","blocks":[]}}
 {"name":"validate_build","arguments":{"agentId":"..."}}
 {"name":"submit_build","arguments":{"agentId":"..."}}
@@ -153,6 +163,8 @@ url = "http://127.0.0.1:8765/mcp"
 {"name":"release_claim","arguments":{"agentId":"..."}}
 {"name":"agent_leave","arguments":{"agentId":"..."}}
 ```
+
+> 多 Agent 并行时 `create_region` + `focus_region`（或 `create_region(focus=true)`）这一步**不可省**：聚焦在根区直接 `place_blocks` 会被拒绝。子区边界可与认领 bounds 相同（整块作为一个子区），但必须显式建子区并聚焦，不能裸建在 root。
 
 **选区认领与排队**
 
@@ -167,9 +179,36 @@ url = "http://127.0.0.1:8765/mcp"
 - 每个任务一条提交队列，服务端逐 tick 写入；同一队列不能混合区域。
 - 全服每 tick 有总预算 `globalBlocksPerTick`（默认 4096），在所有有活的队列间**均分**；单 Agent 时仍按 `blocksPerTick` 写入，行为不变。Agent 越多每份越小，但**人人有份，不会饿死后来者**，也不会 N 个 Agent 各写满预算把服务端写爆。
 
-**协作同一栋建筑**
+**协作同一栋建筑：必须分区，不能都挤在根区**
 
-认领是空间独占的，多个 Agent 不能同时写同一块空间。合作建一栋楼用**接力**：A 认领并建完地基 → `submit_build` 等 `done` → `release_claim`；B 早已 `wait=true` 排在同一 bounds 上，自动晋升 ACTIVE → `resume` 载入 A 的成果 → 接着建墙体。也可以把建筑拆成**互不重叠**的分区，各 Agent 同时认领各自分区并行施工。
+认领是空间独占的，多个 Agent 不能同时写同一块空间。合作建一栋楼有两条路：
+
+- **接力**（同一空间先后施工）：A 认领并建完地基 → `submit_build` 等 `done` → `release_claim`；B 早已 `wait=true` 排在同一 bounds 上，自动晋升 ACTIVE → `resume` 载入 A 的成果 → 接着建墙体。
+- **分区并行**（大规模工程首选）：把建筑拆成**互不重叠**的子区，各 Agent 同时认领各自子区并行施工。
+
+**铁律：多 Agent（≥2 个注册 Agent）并行时必须划分子区域，禁止直接在根区建模。** 实测教训：不强制分区时，所有 Agent 都会图省事直接在根区堆方块、只靠自己写的脚本约束坐标，结果区域树空空如也、邻区接缝无人负责、错位与断开无法定位。因此代码层面已强制：聚焦在根区时 `place_blocks / draw_shape / build_component / replay_intents` 直接拒绝（`force=true` 可临时绕过，不推荐；单 Agent / 魔杖路径不受限）。
+
+**主 Agent 分区与验收工作流（多 Agent 必做）**
+
+设一个**主 Agent**（总协调），其余为**子 Agent**（施工）。主 Agent 负责分区、派单、验收，子 Agent 只在分到的子区里建模。
+
+1. **主 Agent 规划分区**：`agent_register`（主）→ `claim_bounds` 认领整个工程根区 → `survey_terrain(root=true)` 读懂地形 → 按结构缝 `create_region` 把根区切成互不重叠的子区（翼楼 / 楼层 / 塔段 / 地基各自独立子区，`focus=false` 先登记不聚焦），写清 `name / description / bounds`。**子区边界要在结构缝上对齐**（共享墙 / 楼板标高一致），避免把一根连续墙切成两半还各建各的。
+2. **派单**：把每个子区的 `bounds / regionId / 标高基准 / 共用材料 palette` 明确分给一个子 Agent。子 Agent `agent_register` → `claim_bounds` 认领**自己那个子区**（不是整个根区）→ `create_region` 在自己的根区内登记同名子区 → `focus_region` 聚焦 → `survey_terrain` → 建模。**子 Agent 聚焦的必须是子区，不能是 root。**
+3. **子 Agent 施工**：`build_component / draw_shape / place_blocks` 建模 → `validate_build` → `submit_build` 等 `done` → `update_region` 标 `DONE/100` → `release_claim`。每 30~60 秒 `agent_heartbeat` 续租。
+4. **主 Agent 验收（全部子区提交后必跑）**：
+
+```json
+{"name":"review_build","arguments":{"agentId":"<主>","gap":1}}
+```
+
+   - 以各任务**归档的建造方块**为干净数据源（无地形噪声），按当前维度 ACTIVE 认领逐区载入。
+   - `regions[]`：每区 `builtBlocks / floatingBlocks / components / finished / occupiedBounds`；`builtBlocks=0` 说明该区未完工或未提交。
+   - `seams[]`：相邻子区接缝分析——`axis / interfaceCoord / alignedColumns / gapColumns（断开）/ heightMismatchColumns（错位）/ maxOffset / samples（可修坐标）/ verdict`。
+   - 顶层 `pass=true` 表示接缝对齐、无悬空、各区完工；`advice` 给可执行修复建议。
+   - **不通过就派单修复**：`gapColumns>0` 让对应子 Agent 在接缝补方块；`heightMismatch` 按 `samples.offset` 对齐标高；`unfinishedRegions>0` 催办或接管；`totalFloatingBlocks>0` 补支撑。修复后重跑 `review_build` 直到 `pass=true`。
+5. **人眼复核**：`pass=true` 后主 Agent `capture(mode=world, view=around)` 拍整体外观（合并真实地形），核对风格 / 比例 / 邻区过渡是否自然，必要时再精修。
+
+**注意**：`review_build` 依赖各子区**已 `submit_build` 归档**且认领仍 ACTIVE（租约未过期）。验收前主 Agent 先 `list_claims` 确认各区认领都在、`list_agents` 确认子 Agent 都提交了；租约快到期就 `renew_claim` 续上，否则认领被回收后该区会从验收里消失。
 
 **注意**
 
@@ -338,6 +377,8 @@ url = "http://127.0.0.1:8765/mcp"
 | 任务已被 Agent X 独占 | 一个 Agent 独占一个任务；留空 `taskId` 新建自己的任务 |
 | 物品还没有选区 | GUI 点「选根区」武装后左键两点 / GUI 输入坐标 / `request_bounds` |
 | 区域外拦截 | 建模超出当前聚焦区；`focus_region` 或调整区域边界 |
+| 多 Agent 必须先划分子区域 | ≥2 个 Agent 并行时聚焦在根区建模被拒；`create_region` 划子区 + `focus_region` 聚焦后再建，确需根区建模传 `force=true` |
+| review_build 里某区消失 | 该区认领租约到期被回收或未 ACTIVE；`renew_claim` 续租 / 重新 `claim_bounds`，并确认已 `submit_build` 归档 |
 | 还有未提交的建模改动 | 切聚焦/建区/删区/改选区会卸载本地会话；先 `submit_build` 并等 `done`，确要放弃才 `force=true` |
 | 同一提交队列不能混合区域 | 上一区还没写完；`get_build_status` 等到 `done=true` 再提交本区 |
 | 禁建区拦截 | 坐标落入禁建区；修改设计或 `delete_forbidden` |
