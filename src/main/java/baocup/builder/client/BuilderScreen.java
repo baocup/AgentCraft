@@ -225,7 +225,7 @@ public class BuilderScreen extends Screen {
 
     private void regions(GuiGraphics g, int mx, int my) {
         List<Row> rows = flatten();
-        g.drawString(font, "全部区域（含层级） · " + rows.size(), cx, cy, 0xD0D8E0);
+        g.drawString(font, "全部区域（根区→一级→二级，最多 2 层；根区玩家专属） · " + rows.size(), cx, cy, 0xD0D8E0);
         g.enableScissor(cx, ly, cx + cw, ly + lh);
         for (int i = 0; i < rows.size(); i++) {
             Row r = rows.get(i);
@@ -239,7 +239,8 @@ public class BuilderScreen extends Screen {
             g.drawString(font, fit(status(r.item.status) + " " + r.item.progress + "% · " + r.item.blocksPlaced + " 块", textW), tx, y + 17, 0xB8C4D0);
             Bounds b = r.item.bounds();
             g.drawString(font, fit(b == null ? "无边界" : b.display(), textW), tx, y + 29, 0x8FA0B0);
-            action(g, cx + cw - 184, y + 6, 40, 16, "子区", mx, my, 0xFF2A6A8A);
+            // 二级子区（depth≥2）不能再建子区：按钮置灰禁用
+            action(g, cx + cw - 184, y + 6, 40, 16, "子区", mx, my, r.depth < 2 ? 0xFF2A6A8A : 0xFF3A3A3A);
             action(g, cx + cw - 138, y + 6, 40, 16, "聚焦", mx, my, 0xFF2A5A8A);
             action(g, cx + cw - 92, y + 6, 40, 16, "传送", mx, my, 0xFF2A7A4A);
             boolean root = "root".equals(r.item.id);
@@ -322,7 +323,7 @@ public class BuilderScreen extends Screen {
                 if (i >= 0 && i < rows.size()) {
                     Row r = rows.get(i);
                     int y = ly + i * ROW - rScroll;
-                    if (hit(mx, my, cx + cw - 184, y + 6, 40, 16)) { mode("CHILD_REGION", r.item.id); return true; }
+                    if (r.depth < 2 && hit(mx, my, cx + cw - 184, y + 6, 40, 16)) { mode("CHILD_REGION", r.item.id); return true; }
                     if (hit(mx, my, cx + cw - 138, y + 6, 40, 16)) { JsonObject d = new JsonObject(); d.addProperty("id", r.item.id); send("focus_region", d); return true; }
                     if (hit(mx, my, cx + cw - 92, y + 6, 40, 16)) { teleport("region", r.item.id); return true; }
                     if (!"root".equals(r.item.id) && hit(mx, my, cx + cw - 46, y + 6, 40, 16)) { delete("region", r.item.id); return true; }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Minecraft builder",
-    "description": "Adds the minecraft-builder skill and connects the local MCP server of a running Minecraft client, so the agent can read terrain, draw shapes, validate, preview and submit builds in game. The player must hold the external build wand, and blocks enter the world only after submit_build."
+    "description": "Adds the minecraft-builder skill and connects the local MCP server of a running Minecraft client, so the agent can read terrain, draw shapes, validate, preview and submit builds in game. The player must hold the external build wand, and blocks enter the world only after submit_build. Supports parallel multi-agent builds: with two or more agents each must partition a sub-region, and the lead agent runs review_build to accept neighbour seams, alignment and quality."
   }
 }

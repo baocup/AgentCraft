@@ -283,8 +283,8 @@ public final class AgentManager {
         m.ownerName = player.getGameProfile().getName();
         m.dimension = player.serverLevel().dimension().location().toString();
         SelectionStore.Entry selection = selections.get(player.getUUID());
-        // Agent 自建任务不继承玩家手杖选区：空间必须由 claim_bounds 显式认领，
-        // 否则多个 Agent 会一上来就共用玩家那块选区，认领隔离形同虚设。
+        // Agent 自建任务不在这里直接载入玩家选区：总根区由客户端 sync 显式带 rootBounds 继承（只读），
+        // 施工空间再由 claim_bounds 在总根区下认领互不重叠的一级子区，兼顾「一个总根区」与空间隔离。
         if (taskId.startsWith("agent-")) {
             selection = null;
         }
@@ -499,6 +499,26 @@ public final class AgentManager {
                 if (set != null) set.remove(sp.getUUID());
                 return;
             }
+            // Agent 注册新任务时继承玩家手杖选定的总根区（对 agent 只读）：客户端在 sync 数据里带
+            // rootBounds。仅当任务尚无根区几何时载入，避免覆盖已建好的区域树。隔离改由互不重叠的
+            // 一级认领子区保证，根区几何始终来自玩家同一个总根区。
+            if (!data.isBlank()) {
+                JsonObject syncArgs = parseObject(data);
+                if (syncArgs.has("rootBounds")) {
+                    try {
+                        Bounds rootBounds = boundsArgument(syncArgs, "rootBounds");
+                        if (!m.hasBounds || m.bounds == null) {
+                            m.resetRegions(rootBounds);
+                            m.dimension = Json.str(syncArgs, "dimension", m.dimension);
+                            saveMemory(m);
+                            log(taskId, "记忆", "INFO", "继承玩家总根区 " + rootBounds.display()
+                                    + "（agent 只读；认领在其下建一级子区）");
+                        }
+                    } catch (Exception e) {
+                        log(taskId, "记忆", "WARN", "继承总根区失败：" + e.getMessage());
+                    }
+                }
+            }
             watchers.computeIfAbsent(taskId, k -> new LinkedHashSet<>()).add(sp.getUUID());
             pushState(m, false, sp);
             return;
@@ -516,7 +536,7 @@ public final class AgentManager {
                 case "selection_mode" -> applySelectionMode(sp, m, data);
                 case "focus_region" -> applyFocusRegion(sp, m, data);
                 case "create_region" -> applyCreateRegion(sp, m, data, null);
-                case "update_region" -> applyUpdateRegion(sp, m, data, null);
+                case "update_region" -> applyUpdateRegion(sp, m, data, null, false);
                 case "delete_region" -> applyDeleteRegion(sp, m, data, null);
                 case "create_forbidden" -> applyCreateForbidden(sp, m, data, null);
                 case "delete_forbidden" -> applyDeleteForbidden(m, data, null);
@@ -847,6 +867,11 @@ public final class AgentManager {
             regionError(m, out, "父区域不存在或尚未选区：" + parentId);
             return;
         }
+        // 最多嵌套 2 层：根区(0)→一级子区(1)→二级子区(2)。二级子区不能再当父级。
+        if (m.regionDepth(parent.id) >= 2) {
+            regionError(m, out, "区域最多嵌套 2 层（根区→一级子区→二级子区）；二级子区不能再创建子区");
+            return;
+        }
         Bounds bounds;
         try {
             bounds = boundsArgument(args, "bounds");
@@ -875,12 +900,18 @@ public final class AgentManager {
                 + "，范围 " + bounds.display());
     }
 
-    private void applyUpdateRegion(ServerPlayer player, BuildMemory m, String data, JsonObject out) {
+    private void applyUpdateRegion(ServerPlayer player, BuildMemory m, String data, JsonObject out, boolean fromAgent) {
         JsonObject args = parseObject(data);
         String id = Json.str(args, "id", m.activeRegionId);
         BuildRegion region = m.region(id);
         if (region == null) {
             regionError(m, out, "区域不存在：" + id);
+            return;
+        }
+        // 总根区玩家专属：agent 不能改根区的任何字段（边界 / 名称 / 状态 / 进度）。
+        if (fromAgent && BuildRegion.ROOT_ID.equals(region.id)) {
+            regionError(m, out, "根区只能由玩家设定与修改（手杖选区 / GUI 手动输入）；agent 不能修改根区，"
+                    + "请在认领的一级子区或二级子区内施工");
             return;
         }
         if (args.has("name")) {
@@ -1310,6 +1341,85 @@ public final class AgentManager {
         return (int) Math.min(15000, Math.max(500, ms));
     }
 
+    /** 单块 JSON 的安全字符上限（< MAX_JSON 1000000，留余量给协议字段）。 */
+    private static final int QUERY_CHUNK_CHARS = 900_000;
+    /** 单块 JSON 的安全 UTF-8 字节上限（< 自定义包 1048576 字节硬上限）。 */
+    private static final int QUERY_CHUNK_BYTES = 900_000;
+
+    /**
+     * 发送查询结果：超大 JSON 按 UTF-8 字节切块成多个 S2CQueryResult，避免 writeUtf 超 100 万字符
+     * 抛 EncoderException 把玩家踢下线（ground_columns 逐列地形曾达 153 万字符）。客户端按 requestId 重组。
+     */
+    private void sendQueryResult(ServerPlayer sp, String requestId, JsonObject out) {
+        String json = Json.GSON.toJson(out);
+        if (json.length() <= QUERY_CHUNK_CHARS && utf8Length(json) <= QUERY_CHUNK_BYTES) {
+            PacketDistributor.sendToPlayer(sp, new ModPackets.S2CQueryResult(requestId, json, 0, true));
+            return;
+        }
+        List<String> chunks = chunkByUtf8(json, QUERY_CHUNK_BYTES, QUERY_CHUNK_CHARS);
+        for (int i = 0; i < chunks.size(); i++) {
+            PacketDistributor.sendToPlayer(sp,
+                    new ModPackets.S2CQueryResult(requestId, chunks.get(i), i, i == chunks.size() - 1));
+        }
+    }
+
+    private static int utf8Length(String s) {
+        int bytes = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                bytes += 1;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
+    /** 按 UTF-8 字节预算与字符上限贪心切块；不切断代理对，至少前进一格防死循环。 */
+    private static List<String> chunkByUtf8(String s, int byteBudget, int charCap) {
+        List<String> chunks = new ArrayList<>();
+        int n = s.length();
+        int start = 0;
+        while (start < n) {
+            int bytes = 0;
+            int end = start;
+            while (end < n && end - start < charCap) {
+                char c = s.charAt(end);
+                int units = 1;
+                int cb;
+                if (c < 0x80) {
+                    cb = 1;
+                } else if (c < 0x800) {
+                    cb = 2;
+                } else if (Character.isHighSurrogate(c) && end + 1 < n
+                        && Character.isLowSurrogate(s.charAt(end + 1))) {
+                    cb = 4;
+                    units = 2;
+                } else {
+                    cb = 3;
+                }
+                if (bytes + cb > byteBudget) {
+                    break;
+                }
+                bytes += cb;
+                end += units;
+            }
+            if (end <= start) {
+                end = start + 1;
+            }
+            chunks.add(s.substring(start, end));
+            start = end;
+        }
+        return chunks;
+    }
+
     /** 服务端拒收提交时主动通知客户端，避免「客户端以为提交了、服务端其实丢了」。 */
     private void notifyCommitRejected(ServerPlayer sp, String taskId, String reason,
                                       int pending, int capacity, int retry) {
@@ -1320,7 +1430,7 @@ public final class AgentManager {
         o.addProperty("pendingBlocks", pending);
         o.addProperty("capacity", capacity);
         o.addProperty("retryAfterMs", retry);
-        PacketDistributor.sendToPlayer(sp, new ModPackets.S2CQueryResult(taskId, Json.GSON.toJson(o)));
+        sendQueryResult(sp, taskId, o);
     }
 
     /**
@@ -1556,8 +1666,7 @@ public final class AgentManager {
         }
         if (m == null || !authorized(sp, taskId)) {
             out.addProperty("error", "没有该任务的访问权限");
-            PacketDistributor.sendToPlayer(sp,
-                    new ModPackets.S2CQueryResult(requestId, Json.GSON.toJson(out)));
+            sendQueryResult(sp, requestId, out);
             return;
         }
         m.ensureRegions();
@@ -1580,7 +1689,7 @@ public final class AgentManager {
                     out.addProperty("activeRegionId", m.activeRegionId);
                 }
                 case "create_region" -> applyCreateRegion(sp, m, payload.payload(), out);
-                case "update_region" -> applyUpdateRegion(sp, m, payload.payload(), out);
+                case "update_region" -> applyUpdateRegion(sp, m, payload.payload(), out, true);
                 case "delete_region" -> applyDeleteRegion(sp, m, payload.payload(), out);
                 case "focus_region" -> applyFocusRegion(m, payload.payload(), out);
                 case "list_forbidden_zones" -> out.add("zones", Json.GSON.toJsonTree(m.safeForbiddenZones()));
@@ -1608,8 +1717,7 @@ public final class AgentManager {
                 || "request_bounds".equals(payload.query()) || "claim_bounds".equals(payload.query()))) {
             pushState(m, false, sp);
         }
-        PacketDistributor.sendToPlayer(sp,
-                new ModPackets.S2CQueryResult(requestId, Json.GSON.toJson(out)));
+        sendQueryResult(sp, requestId, out);
     }
 
     // ------------------------------------------------------------------
@@ -1617,8 +1725,8 @@ public final class AgentManager {
     // ------------------------------------------------------------------
 
     /**
-     * 认领一块建造空间并设为本任务根建造区。空间被占时可 wait=true 排队；
-     * 排队期间不能提交方块，先到先得晋升为 ACTIVE 后才可写入世界。
+     * 在玩家总根区下认领一块建造空间，自动创建（或复用）一级子区（L1）并聚焦——根区保持不变。
+     * 空间被占时可 wait=true 排队；排队期间不能提交方块，先到先得晋升为 ACTIVE 后才可写入世界。
      */
     private void queryClaimBounds(ServerPlayer player, BuildMemory m, String payload, JsonObject out) {
         JsonObject args = parseObject(payload);
@@ -1644,6 +1752,19 @@ public final class AgentManager {
         bounds.y2 = Math.min(worldMax, bounds.y2);
         bounds.normalize();
         String dimension = player.serverLevel().dimension().location().toString();
+        // 总根区玩家专属：认领不再重置根区，而是在玩家总根区下建一级子区。
+        // 先校验根区已确立、且认领范围完整落在总根区内，避免先占空间再失败。
+        m.ensureRegions();
+        if (!m.hasBounds || m.bounds == null) {
+            out.addProperty("error", "总根区尚未由玩家选定：请玩家手持「外部建造手杖」左键两点选定总根区，"
+                    + "或重新 agent_register 继承玩家总根区后再 claim_bounds");
+            return;
+        }
+        if (!m.bounds.contains(bounds)) {
+            out.addProperty("error", "认领范围必须完整位于玩家总根区 " + m.bounds.display()
+                    + " 内（根区由玩家设定，agent 不能修改）");
+            return;
+        }
         long now = System.currentTimeMillis();
         long ttl = Math.max(30, Json.integer(args, "leaseSeconds", BuilderConfig.claimLeaseSeconds())) * 1000L;
         ClaimBoard.Outcome outcome = claims.claim(agentId, Json.str(args, "agentName", ""),
@@ -1654,15 +1775,25 @@ public final class AgentManager {
             return;
         }
         BuildClaim claim = outcome.claim;
-        // 认领成功（含排队）才改根区：排队者先拿到几何范围，晋升后即可建模。
-        // 非破坏性：同一几何范围重复认领（重启后重认领 / 续租）保留已建好的区域树，
-        // 只有根区几何真的变了才重建，避免「重认领把子区域全清空」。
-        boolean sameBounds = m.bounds != null
-                && java.util.Arrays.equals(m.bounds.toArray(), bounds.toArray());
-        boolean regionsPreserved = sameBounds && !m.regions.isEmpty();
-        if (!regionsPreserved) {
-            m.resetRegions(bounds);
+        // 认领成功（含排队）后在总根区下创建/复用一级子区（L1）并聚焦，根区保持不变。
+        // 幂等：同一几何范围重复认领（重启重认领 / 续租）复用已有子区，不重复创建、不清空区域树。
+        BuildRegion claimRegion = null;
+        for (BuildRegion r : m.safeRegions()) {
+            if (BuildRegion.ROOT_ID.equals(r.parentId) && r.bounds() != null
+                    && java.util.Arrays.equals(r.bounds().toArray(), bounds.toArray())) {
+                claimRegion = r;
+                break;
+            }
         }
+        boolean regionCreated = false;
+        if (claimRegion == null) {
+            String regionName = cleanText(Json.str(args, "agentName", ""), "认领区", 60);
+            claimRegion = new BuildRegion(UUID.randomUUID().toString(), BuildRegion.ROOT_ID, regionName, bounds);
+            claimRegion.description = "Agent " + agentId + " 认领的施工子区（claim " + claim.id + "）";
+            m.safeRegions().add(claimRegion);
+            regionCreated = true;
+        }
+        m.activeRegionId = claimRegion.id;
         m.dimension = dimension;
         saveMemory(m);
         markDirty(m.taskId);
@@ -1677,17 +1808,22 @@ public final class AgentManager {
         out.addProperty("expiresAt", claim.expiresAt);
         out.addProperty("leaseSeconds", ttl / 1000);
         out.add("bounds", Json.GSON.toJsonTree(bounds.toArray()));
-        out.addProperty("regionsPreserved", regionsPreserved);
+        out.addProperty("regionId", claimRegion.id);
+        out.addProperty("activeRegionId", claimRegion.id);
+        out.addProperty("regionCreated", regionCreated);
+        out.add("rootBounds", Json.GSON.toJsonTree(m.bounds.toArray()));
         out.add("conflicts", claimsJson(outcome.conflicts, now));
         if (outcome.queued) {
-            out.addProperty("hint", "空间被占用，已排队第 " + position + " 位；排队期间不能 submit_build。"
-                    + "继续 renew_claim 续租并轮询 state，变 ACTIVE 后即可建模");
+            out.addProperty("hint", "空间被占用，已排队第 " + position + " 位；已在总根区下登记一级子区 "
+                    + claimRegion.name + "，排队期间不能 submit_build。继续 renew_claim 续租并轮询 state，变 ACTIVE 后即可建模");
         } else {
-            out.addProperty("hint", "已认领并设为根建造区；每 " + Math.max(15, ttl / 2000)
-                    + " 秒内 renew_claim 续租一次，建完 release_claim 把空间让给排队者");
+            out.addProperty("hint", "已认领并在总根区下创建一级子区 " + claimRegion.name
+                    + "（已聚焦，根区不变）；直接在其中建模，或 create_region 再划二级子区（最多 2 层）。每 "
+                    + Math.max(15, ttl / 2000) + " 秒内 renew_claim 续租一次，建完 release_claim 把空间让给排队者");
         }
         log(m.taskId, "认领", "INFO", "Agent " + agentId + " 认领 " + bounds.display()
-                + "（" + claim.state + (outcome.queued ? "，排队第 " + position + " 位" : "") + "）");
+                + " → 一级子区 " + claimRegion.name + "（" + claim.state
+                + (outcome.queued ? "，排队第 " + position + " 位" : "") + "）");
     }
 
     private void queryReleaseClaim(BuildMemory m, String payload, JsonObject out) {

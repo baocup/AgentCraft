@@ -10,10 +10,15 @@ the rest of the 40 builder tools, including the multi-agent ones: `agent_registe
 own `agentId`, claims a non-overlapping region, and queues (`wait=true`) when the space is taken.
 Claims carry a lease, so a crashed agent never holds a region forever.
 
+**The root region is player-owned.** The player selects one total root with the wand; each agent
+inherits it read-only on `agent_register` and cannot modify it. `claim_bounds` claims a space inside
+that root and auto-creates a focused level-1 sub-region (the root never changes); agents may
+`create_region` a level-2 sub-region inside it, with nesting capped at two levels.
+
 **Multi-agent builds must partition.** With two or more registered agents, modeling directly in the
-root region is rejected: each agent must `create_region` a non-overlapping sub-region and
-`focus_region` it before building (`limits.requireSubregionsMultiAgent`, default on; single-agent and
-wand paths are unaffected). When every sub-region is submitted, the lead agent runs `review_build` to
+root region is rejected: each agent must `claim_bounds` a non-overlapping level-1 sub-region (auto-
+created and focused) before building (`limits.requireSubregionsMultiAgent`, default on; single-agent
+and wand paths are unaffected). When every sub-region is submitted, the lead agent runs `review_build` to
 check neighbour seams, height misalignment and build quality across regions; it returns per-region
 stats, seam samples with fixable coordinates, and a `pass` flag with actionable advice. The build is
 only accepted once `pass=true`.

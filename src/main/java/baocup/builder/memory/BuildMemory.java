@@ -1,9 +1,11 @@
 package baocup.builder.memory;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import baocup.builder.util.Bounds;
 
@@ -150,6 +152,28 @@ public final class BuildMemory {
     public BuildRegion rootRegion() {
         ensureRegions();
         return findRegionDirect(BuildRegion.ROOT_ID);
+    }
+
+    /**
+     * 区域嵌套深度：根区=0，一级子区=1，二级子区=2。沿 parentId 链向上数到根，
+     * 带环保护。用于「最多套 2 层」校验：深度≥2 的区域不能再当父级。
+     */
+    public int regionDepth(String id) {
+        if (id == null || id.isEmpty() || BuildRegion.ROOT_ID.equals(id)) {
+            return 0;
+        }
+        int depth = 0;
+        String cur = id;
+        Set<String> seen = new HashSet<>();
+        while (cur != null && !cur.isEmpty() && !BuildRegion.ROOT_ID.equals(cur) && seen.add(cur)) {
+            BuildRegion r = findRegionDirect(cur);
+            if (r == null) {
+                break;
+            }
+            cur = r.parentId;
+            depth++;
+        }
+        return depth;
     }
 
     public BuildRegion activeRegion() {

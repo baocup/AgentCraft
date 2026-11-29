@@ -85,16 +85,27 @@ public final class ModPackets {
         }
     }
 
-    /** 服务端查询结果，requestId 用于和发起的查询配对。 */
-    public record S2CQueryResult(String requestId, String json) implements CustomPacketPayload {
+    /**
+     * 服务端查询结果，requestId 用于和发起的查询配对。
+     *
+     * <p>大结果（如 ground_columns 逐列地形）的 JSON 会超过 {@link #MAX_JSON} 字符上限，
+     * 直接 writeUtf 会抛 EncoderException 并把玩家踢下线。因此服务端把超大 JSON 切成多块，
+     * 每块单独成包：{@code seq} 从 0 递增，{@code last} 标记最后一块；客户端按 requestId
+     * 顺序拼接还原后再解析。单包结果 seq=0、last=true，与旧行为等价。
+     */
+    public record S2CQueryResult(String requestId, String json, int seq, boolean last)
+            implements CustomPacketPayload {
         public static final Type<S2CQueryResult> TYPE =
                 new Type<>(ResourceLocation.fromNamespaceAndPath(BuilderMod.MODID, "query_result"));
         public static final StreamCodec<RegistryFriendlyByteBuf, S2CQueryResult> STREAM_CODEC = StreamCodec.of(
                 (buf, value) -> {
                     buf.writeUtf(value.requestId, 64);
-                    buf.writeUtf(value.json == null ? "{}" : value.json, MAX_JSON);
+                    buf.writeUtf(value.json == null ? "" : value.json, MAX_JSON);
+                    buf.writeVarInt(value.seq);
+                    buf.writeBoolean(value.last);
                 },
-                buf -> new S2CQueryResult(buf.readUtf(64), buf.readUtf(MAX_JSON)));
+                buf -> new S2CQueryResult(buf.readUtf(64), buf.readUtf(MAX_JSON),
+                        buf.readVarInt(), buf.readBoolean()));
 
         @Override
         public Type<? extends CustomPacketPayload> type() {

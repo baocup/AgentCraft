@@ -100,6 +100,8 @@ public final class ClientBuildHost {
     private int callSeq;
     /** 等待服务端回包的世界查询；key 是 requestId。 */
     private final Map<String, CompletableFuture<JsonObject>> pendingQueries = new ConcurrentHashMap<>();
+    /** 超大查询结果的分块重组缓冲：requestId → 已收到的前序块（last 块到达后拼接并移除）。 */
+    private final Map<String, StringBuilder> partialQueryResults = new ConcurrentHashMap<>();
     private final Map<String, Integer> resumeTotals = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger querySeq =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -287,7 +289,8 @@ public final class ClientBuildHost {
         array.add(tool("agent_register",
                 "注册一个 Agent，取得 agentId 与专属 taskId。多个 Agent 可并行建造，数量不设上限："
                         + "每个 Agent 独占一个任务，因此各有独立的局部世界、区域树、聚焦区与提交队列，互不踩踏。"
-                        + "留空 taskId 新建专属任务（随后必须 claim_bounds 认领空间才能建模）；"
+                        + "留空 taskId 新建专属任务，并继承玩家手杖当前选定的总根区（对 agent 只读）——"
+                        + "玩家须先手持手杖左键两点选好总根区；随后 claim_bounds 在总根区下认领一级子区才能建模。"
                         + "传 taskId 可独占复用手杖已建立的任务，已被别的 Agent 占用则拒绝。"
                         + "注册后每个工具调用都带上 agentId；不带 agentId 则回退到玩家手持手杖的单人链路。",
                 """
@@ -317,10 +320,12 @@ public final class ClientBuildHost {
                         + "用于多 Agent 协作时查看谁在建哪块、谁还占着空间。",
                 "{\"type\":\"object\",\"properties\":{}}"));
         array.add(tool("claim_bounds",
-                "认领一块建造空间并设为本 Agent 任务的根建造区。同维度内 ACTIVE 认领的包围盒互不相交，"
-                        + "这是「两个 Agent 不会写同一格」的硬保证。空间被占时传 wait=true 排队（先到先得），"
-                        + "排队期间不能 submit_build；轮询 renew_claim / list_claims 看 state 变 ACTIVE 后即可建模。"
-                        + "认领带租约，必须周期性 renew_claim 或 agent_heartbeat 续租。",
+                "在玩家总根区下认领一块建造空间，自动创建（或复用）一个一级子区（L1）并聚焦——根区保持不变。"
+                        + "根区由玩家手杖选定、对 agent 只读；认领范围必须完整落在总根区内。"
+                        + "同维度内 ACTIVE 认领的包围盒互不相交，这是「两个 Agent 不会写同一格」的硬保证。"
+                        + "空间被占时传 wait=true 排队（先到先得），排队期间不能 submit_build；"
+                        + "轮询 renew_claim / list_claims 看 state 变 ACTIVE 后即可建模。"
+                        + "认领带租约，必须周期性 renew_claim 或 agent_heartbeat 续租。回执带 regionId（聚焦的一级子区）。",
                 """
                         {"type":"object","properties":{
                           "agentId":{"type":"string"},
@@ -367,6 +372,8 @@ public final class ClientBuildHost {
                 "{\"type\":\"object\",\"properties\":{}}"));
         array.add(tool("create_region",
                 "在父区域内创建细分区；bounds 必须完整位于父区域。默认聚焦新区域，后续建模只载入它。"
+                        + "嵌套最多 2 层：根区→一级子区（L1）→二级子区（L2），二级子区不能再创建子区（会被拒绝）。"
+                        + "claim_bounds 已自动建好一级子区，通常只需在其下再划二级子区。"
                         + "focus=true 会切换聚焦并卸载旧区本地会话：有未提交增量时会被拒绝，"
                         + "先 submit_build 落盘再建下一区；只想登记区域不切聚焦就传 focus=false。",
                 """
@@ -377,7 +384,8 @@ public final class ClientBuildHost {
                           "bounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6}
                         },"required":["name","bounds"]}"""));
         array.add(tool("update_region",
-                "更新区域名称、描述、PLANNED/IN_PROGRESS/DONE 状态、0..100 进度；也可调整非根区域 bounds。",
+                "更新区域名称、描述、PLANNED/IN_PROGRESS/DONE 状态、0..100 进度；也可调整非根区域 bounds。"
+                        + "根区（root）玩家专属：agent 不能修改根区的任何字段，只能改一级/二级子区。",
                 """
                         {"type":"object","properties":{
                           "id":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},
@@ -431,10 +439,10 @@ public final class ClientBuildHost {
                           "maxComponents":{"type":"integer","description":"允许的 6 邻接连通分量数，默认不限制"}
                         }}"""));
         array.add(tool("request_bounds",
-                "自行设定根建造范围（绝对世界坐标，无选区体积上限）。与玩家在 GUI 里手动输入坐标等效："
-                        + "会提交给服务端写回物品并刷新选区，成功返回 approved=true 与生效的 bounds；"
-                        + "返回 status=pending 说明还没同步完，稍后用 get_context 复查。"
-                        + "范围一旦大于玩家原本的选区，建筑会被截断，所以动工前先确认。",
+                "带 agentId 时等价于 claim_bounds：在玩家总根区下认领一块空间并自动建一级子区聚焦（根区玩家专属、agent 不能改）。"
+                        + "不带 agentId 是玩家单人手杖链路：设定手杖根建造范围（绝对世界坐标），写回物品并刷新选区，"
+                        + "成功返回 approved=true 与生效 bounds；status=pending 说明还没同步完，稍后用 get_context 复查。"
+                        + "agent 要施工请用 claim_bounds 认领总根区内的一级子区，不要试图改根区。",
                 """
                         {"type":"object","properties":{
                           "bounds":{"type":"array","items":{"type":"integer"},
@@ -934,9 +942,17 @@ public final class ClientBuildHost {
                     : "该任务刚被其它 Agent 抢占，请重试或留空 taskId 新建"));
             return;
         }
+        // 新建任务时继承玩家手杖选定的总根区（对 agent 只读）：sync 带上 rootBounds，
+        // 服务端据此建立根区。之后 claim_bounds 在总根区下认领互不重叠的一级子区施工。
+        HeldItem held = held();
+        boolean inheritedRoot = held != null && held.bounds() != null;
         if (!attached) {
-            // 新建任务：让服务端建立记忆并把本玩家加为观察者，之后才能查询与提交
-            PacketDistributor.sendToServer(new ModPackets.C2SAction(slot.taskId, "sync", ""));
+            JsonObject syncData = new JsonObject();
+            if (inheritedRoot) {
+                syncData.add("rootBounds", Json.GSON.toJsonTree(held.bounds().toArray()));
+                syncData.addProperty("dimension", held.dimension());
+            }
+            PacketDistributor.sendToServer(new ModPackets.C2SAction(slot.taskId, "sync", syncData.toString()));
         }
         JsonObject out = new JsonObject();
         out.addProperty("agentId", slot.agentId);
@@ -944,10 +960,20 @@ public final class ClientBuildHost {
         out.addProperty("taskId", slot.taskId);
         out.addProperty("attached", attached);
         out.addProperty("onlineAgents", agents.size());
-        out.addProperty("hint", attached
+        out.addProperty("inheritedRoot", !attached && inheritedRoot);
+        if (!attached && inheritedRoot) {
+            out.add("rootBounds", Json.GSON.toJsonTree(held.bounds().toArray()));
+        }
+        String rootHint = attached
                 ? "已独占复用该任务；此后每个工具都带 agentId=\"" + slot.agentId + "\""
-                : "已新建专属任务；下一步 claim_bounds 认领选区（被占可 wait=true 排队），"
-                + "此后每个工具都带 agentId=\"" + slot.agentId + "\"");
+                : inheritedRoot
+                ? "已新建专属任务并继承玩家总根区 " + describe(held.bounds().toArray())
+                + "（根区对 agent 只读）；下一步 claim_bounds 在总根区下认领一级子区（被占可 wait=true 排队），"
+                + "此后每个工具都带 agentId=\"" + slot.agentId + "\""
+                : "已新建专属任务，但玩家尚未选定总根区：请玩家手持「外部建造手杖」左键两点选定总根区，"
+                + "再重新 agent_register 继承（或直接在总根区确立后 claim_bounds）。此后每个工具都带 agentId=\""
+                + slot.agentId + "\"";
+        out.addProperty("hint", rootHint);
         logLine(slot.taskId, "Agent 注册 " + slot.name + "（" + slot.agentId + "）");
         future.complete(out);
     }
@@ -1130,6 +1156,7 @@ public final class ClientBuildHost {
         pendingQueries.put(requestId, future);
         future.whenComplete((result, error) -> {
             pendingQueries.remove(requestId);
+            partialQueryResults.remove(requestId);
             // 跟踪认领状态：排队时客户端就拦下提交，避免服务端静默拒收而回执却报 submitted
             if (result == null || slot == null) {
                 return;
@@ -1155,9 +1182,20 @@ public final class ClientBuildHost {
         if (payload == null) {
             return;
         }
+        // 分块重组：非 last 块先缓存，last 块到达后拼接完整 JSON 再解析（单包结果 last=true 直接还原）。
+        String requestId = payload.requestId();
+        String chunk = payload.json() == null ? "" : payload.json();
+        String full;
+        if (payload.last()) {
+            StringBuilder sb = partialQueryResults.remove(requestId);
+            full = sb == null ? chunk : sb.append(chunk).toString();
+        } else {
+            partialQueryResults.computeIfAbsent(requestId, k -> new StringBuilder()).append(chunk);
+            return;
+        }
         JsonObject json;
         try {
-            json = Json.GSON.fromJson(payload.json(), JsonObject.class);
+            json = Json.GSON.fromJson(full, JsonObject.class);
         } catch (Exception e) {
             json = new JsonObject();
         }

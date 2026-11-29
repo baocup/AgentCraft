@@ -12,7 +12,7 @@
 
 ## 快速开始
 
-1. 启动游戏（单人世界或多人服务器均可），手持**外部建造手杖**：右键开 GUI 点「选根区」武装，再左键两点选好范围（第二点落下自动退出选点），并**一直保持手持**。也可跳过选点，让 Agent 调 `request_bounds` 设界。
+1. 启动游戏（单人世界或多人服务器均可），手持**外部建造手杖**：右键开 GUI 点「选根区」武装，再左键两点选好**总根区**（第二点落下自动退出选点），并**一直保持手持**。总根区玩家专属：多 Agent 注册时继承它（只读），再各自 `claim_bounds` 认领一级子区施工。单人链路也可让 Agent 调 `request_bounds`（不带 agentId）设界。
 2. 确认客户端日志有 `[建造] 本地 MCP 已监听 http://127.0.0.1:8765/mcp`。
 3. 在 Agent 里配置 MCP server：
 
@@ -63,7 +63,7 @@
 
 同一个 MCP 端点可同时服务任意多个 Agent，**数量不设上限**。`agent_register` 给每个 Agent 一个专属 taskId，于是各有独立的局部体素世界、区域树、聚焦区、提交队列与截图目录，互不踩踏。
 
-- **选区认领**：`claim_bounds` 认领空间并设为根建造区。同维度内 ACTIVE 认领的包围盒**互不相交**，这是"两个 Agent 不会写同一格"的硬保证；提交前还会再校验一次重叠。
+- **总根区玩家专属**：玩家手杖选定总根区，Agent 注册新任务时继承（只读），不能改根区。`claim_bounds` 在总根区下认领空间并**自动建一级子区（L1）聚焦**（根区不变）；可再 `create_region` 建二级子区，**最多嵌套 2 层**。同维度内 ACTIVE 认领的包围盒**互不相交**，这是"两个 Agent 不会写同一格"的硬保证；提交前还会再校验一次重叠。
 - **排队**：空间被占时传 `wait=true` 进入 WAITING，按**先到先得**晋升；排队期间 `submit_build` 被拒绝。`list_claims` 看全局占用与位次。
 - **租约**：默认 300 秒（配置 `claimLeaseSeconds`），靠 `agent_heartbeat` / `renew_claim` 续租。服务端每秒巡检，到期自动释放并晋升排队者 —— 崩掉的 Agent 不会永久霸占选区。
 - **公平写入**：全服每 tick 总预算 `globalBlocksPerTick`（默认 4096）在所有有活的提交队列间均分；单 Agent 时仍按 `blocksPerTick` 写入。Agent 越多每份越小，但人人有份，不会饿死后来者，也不会写爆服务端。
@@ -71,13 +71,14 @@
 
 ### 多 Agent 必须分区，主 Agent 必须验收
 
-**≥2 个注册 Agent 并行时禁止直接在根区（root）建模**：`place_blocks / draw_shape / build_component / replay_intents` 聚焦在根区会被代码直接拒绝。必须先 `create_region` 划出互不重叠的子区（按结构缝切分：翼楼 / 楼层 / 塔段），`focus_region` 聚焦后再建。这是实测教训——不强制分区时所有 Agent 都图省事在根区堆方块、只靠自写脚本约束坐标，结果区域树空空如也、邻区接缝无人负责。开关 `limits.requireSubregionsMultiAgent`（默认 true）；单 Agent / 魔杖路径不受限，`force=true` 可临时绕过（不推荐）。
+**≥2 个注册 Agent 并行时禁止直接在根区（root）建模**：`place_blocks / draw_shape / build_component / replay_intents` 聚焦在根区会被代码直接拒绝。必须用 `claim_bounds` 在总根区下认领互不重叠的一级子区（自动创建并聚焦，按结构缝切分：翼楼 / 楼层 / 塔段），需要更细再 `create_region` 建二级子区（最多 2 层）。这是实测教训——不强制分区时所有 Agent 都图省事在根区堆方块、只靠自写脚本约束坐标，结果区域树空空如也、邻区接缝无人负责。开关 `limits.requireSubregionsMultiAgent`（默认 true）；单 Agent / 魔杖路径不受限，`force=true` 可临时绕过（不推荐）。
 
 设一个**主 Agent**统筹分区、派单、验收，其余**子 Agent**只在分到的子区施工：
 
-1. 主 Agent `claim_bounds` 认领整个工程根区 → `survey_terrain(root=true)` → 按结构缝规划互不重叠子区（可 `create_region(focus=false)` 登记作参考），子区边界在结构缝上对齐（共享墙 / 楼板标高一致）。
-2. **主 Agent `release_claim` 让出整个根区**：ACTIVE 认领互不相交，主 Agent 占着根区时子 Agent 认领子区会因重叠被拒。释放后主 Agent 保留 `agentId` 用于验收（`review_build` 读全局 ACTIVE 认领，不需主 Agent 持有认领）。
-3. 派单：每个子区的 `bounds / 标高基准 / 共用 palette` 分给一个子 Agent。子 Agent `claim_bounds` 认领**自己那个互不重叠的子区** → `create_region(focus=true)` 聚焦 → 建模 → `validate_build` → `submit_build` 等 `done` → `update_region` 标 `DONE/100`。**聚焦的必须是子区不能是 root；施工期间保持认领 ACTIVE**（每 30~60 秒 `agent_heartbeat` 续租），**不要提前 release**。
+0. **玩家选定总根区**：玩家手杖左键两点（或 GUI 输入坐标）选定整个工程总根区；根区玩家专属、对 Agent 只读，所有 Agent 继承同一个总根区。
+1. 主 Agent `agent_register`（继承总根区）→ `claim_bounds` 认领整个工程范围（在总根区下建一级子区）→ `survey_terrain(root=true)` → 按结构缝规划互不重叠子区（可 `create_region(parentId="root", focus=false)` 登记作参考），子区边界在结构缝上对齐（共享墙 / 楼板标高一致）。
+2. **主 Agent `release_claim` 让出整个工程范围**：ACTIVE 认领互不相交，主 Agent 占着整个范围时子 Agent 认领子区会因重叠被拒。释放后主 Agent 保留 `agentId` 用于验收（`review_build` 读全局 ACTIVE 认领，不需主 Agent 持有认领）。
+3. 派单：每个子区的 `bounds / 标高基准 / 共用 palette` 分给一个子 Agent。子 Agent `agent_register`（继承总根区）→ `claim_bounds` 认领**自己那个互不重叠的子区**（自动在总根区下建一级子区并聚焦）→ 建模（需要更细就 `create_region` 建二级子区，最多 2 层）→ `validate_build` → `submit_build` 等 `done` → `update_region` 标 `DONE/100`。**聚焦的必须是认领的子区不能是 root；施工期间保持认领 ACTIVE**（每 30~60 秒 `agent_heartbeat` 续租），**不要提前 release**。
 4. **全部子区提交后主 Agent 必跑 `review_build`**：以各任务归档的建造方块为干净数据源（无地形噪声），返回 `regions[]`（builtBlocks / floatingBlocks / components / finished）与 `seams[]`（相邻区接缝：gapColumns 断开 / heightMismatchColumns 错位 / maxOffset / samples 可修坐标 / verdict），顶层 `pass=true` 才算完工。不通过就按 `advice` 派单修复（补缝 / 对齐标高 / 补支撑 / 催办），重跑直到 `pass=true`。
 5. `pass=true` 后主 Agent `capture(mode=world, view=around)` 人眼复核整体外观与邻区过渡；**确认通过后**各子 Agent 才 `release_claim` + `agent_leave`，主 Agent `agent_leave` 收尾。
 
@@ -93,7 +94,7 @@
 - **两条过中心剖面** `sections`，以及 **最大近似平整台地** `platform`（建议基准面 Y、水平范围、挖方/填方估算）与 `advice` 落地建议。
 
 大区域自动按 `step` 降采样（每格代表 step×step），`maxGrid` 上限 96、`detail=compact` 可省 token；
-`columnsAboveRegion > 0` 表示真实地表高于选区顶部，需要抬高根区或先挖方。
+`columnsAboveRegion > 0` 表示真实地表高于选区顶部，需要请玩家抬高总根区（根区玩家专属）或先挖方。
 Agent 据此选择分层落地、台阶式地基、嵌岩或悬挑，而不是整片拉平；精确尺寸再用 `read_world` 逐格复核。
 
 ### 区域推进：建完一区自己切下一区
@@ -130,7 +131,8 @@ globalBlocksPerTick = 4096  # 全服每 tick 写入总预算，在各队列间�
 ## 选区（重点）
 
 - **选区完全由玩家用手杖决定**：手持默认不选点，需在 GUI 点「选根区/选子区/选禁建区」（或区域行「子区」）武装后左键两点设定起终点，第二点落下自动退出；`get_context` 读到的 `bounds` 就是 Agent 能写的全部空间。
-- **选区三种确定方式**：玩家 GUI 武装后左键两点、玩家在 GUI 手动输入坐标、或 Agent 调用 `request_bounds` 自主设定（会写回手杖并立即生效，不需要额外确认）。
+- **总根区只能由玩家设定/修改**：玩家 GUI 武装后左键两点、或玩家在 GUI 手动输入坐标。Agent 注册新任务时继承该总根区（只读），不能改根区。
+- **Agent 的施工范围靠认领**：`claim_bounds`（或带 `agentId` 的 `request_bounds`）在总根区下认领一块空间，自动建一级子区（L1）并聚焦；可再 `create_region` 建二级子区（L2），最多嵌套 2 层。单人链路（不带 `agentId`）的 `request_bounds` 才直接设定手杖根区。
 - 写入超出 `bounds`、`y` 越界或方块 id 非法的条目会被逐条拒绝，回执里给出 `rejected` 计数与前 10 条样例，不会静默改世界。
 - 手杖选区没有体积上限；单次工具调用的写入量由 `agentMaxBlocksPerCall` / `agentMaxCellsPerCall` 约束。
 
