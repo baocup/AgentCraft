@@ -91,12 +91,72 @@ public final class AgentManager {
         m.dirtyStates.clear();
         m.selections.load(m.store.loadSelections());
         BlockIndex.get().loadExternal(m.gameDir);
+        m.recoverJournals();
         BuilderMod.LOGGER.info("[建造] 记忆已从 {} 恢复，共 {} 个建造任务",
                 m.store.root(), m.memories.size());
         selfCheck();
         // 外部 Agent 的 MCP 接口已下沉到客户端（ClientBuildHost）：每个客户端独立端口，
         // 几何编译 / VoxelWorld / 拍照渲染都在本地，服务端只负责接收方块提交。
         BuilderMod.LOGGER.info("[建造] 外部 Agent 接口在客户端开放，服务端只接收 C2SCommit 方块提交");
+    }
+
+    /**
+     * 崩溃恢复：把上次没写完的提交事务从 WAL 重建回写入队列。
+     *
+     * <p>不依赖 Minecraft autosave —— 世界可能已经回滚，但日志里的方块还在。
+     * 消费顺序与写入顺序都按同一个 y 优先 key 排序，所以跳过前 {@code consumed} 条
+     * 就是「还没写进世界的部分」，重建是确定性的。
+     */
+    private void recoverJournals() {
+        var unfinished = baocup.builder.memory.BuildJournal.scan(store.journalDir());
+        if (unfinished.isEmpty()) {
+            return;
+        }
+        for (var recovered : unfinished.values()) {
+            BuildMemory m = memories.get(recovered.taskId);
+            if (m == null) {
+                BuilderMod.LOGGER.warn("[建造] 提交日志 {} 没有对应任务记忆，跳过恢复", recovered.taskId);
+                continue;
+            }
+            m.ensureRegions();
+            CommitJob job = new CommitJob(recovered.taskId, recovered.dimension);
+            job.regionId = recovered.regionId == null || recovered.regionId.isBlank()
+                    ? BuildRegion.ROOT_ID : recovered.regionId;
+            BuildRegion region = m.region(job.regionId);
+            if (region == null || region.bounds() == null) {
+                region = m.activeRegion();
+                job.regionId = region.id;
+            }
+            job.bounds = region.bounds() == null ? null : region.bounds().copy();
+            job.summary = recovered.summary;
+            List<baocup.builder.memory.BuildJournal.Entry> sorted =
+                    new ArrayList<>(recovered.entries);
+            sorted.sort(java.util.Comparator.comparingLong(
+                    e -> commitSortKey(e.x(), e.y(), e.z())));
+            long skip = Math.min(recovered.consumed, sorted.size());
+            for (int i = (int) skip; i < sorted.size(); i++) {
+                var e = sorted.get(i);
+                job.pending.put(commitSortKey(e.x(), e.y(), e.z()),
+                        new CommitBlock(e.x(), e.y(), e.z(), e.state()));
+            }
+            job.total = sorted.size();
+            job.consumed = skip;
+            job.lastCheckpoint = skip;
+            // 客户端崩溃后不一定会重发 last：这里强制收尾，先把已有部分写完并归档，
+            // 剩余缺口由 reconcile 对账补差，而不是无限期挂在队列里。
+            job.last = true;
+            job.recovered = true;
+            job.journal = new baocup.builder.memory.BuildJournal(store.journalDir(), recovered.taskId);
+            job.journal.open(recovered.dimension, job.regionId,
+                    job.bounds == null ? null : job.bounds.toArray(), recovered.summary);
+            commitJobs.put(recovered.taskId, job);
+            m.status = "BUILDING";
+            m.stage = "崩溃恢复 · 补写未完成提交";
+            log(recovered.taskId, "提交", "WARN", "检测到未完成的提交事务：日志共 "
+                    + sorted.size() + " 格，已写入 " + skip + " 格，正在补写剩余 "
+                    + job.pending.size() + " 格（不依赖自动存档）");
+        }
+        BuilderMod.LOGGER.info("[建造] 崩溃恢复：重建 {} 个未完成提交事务", unfinished.size());
     }
 
     /**
@@ -175,6 +235,14 @@ public final class AgentManager {
             }
             m.store.saveSelections(m.selections.toJson());
             BuilderMod.LOGGER.info("[建造] 已保存 {} 份记忆与玩家选区", m.memories.size());
+        }
+        // 正常关服：把每个未完成队列的消费进度写进 WAL，下次启动据此精确续写。
+        // 崩溃走不到这里也没关系 —— 批次本身已经 fsync，最多重放一个 ckpt 间隔。
+        for (CommitJob job : m.commitJobs.values()) {
+            if (job.journal != null) {
+                job.journal.checkpoint(job.consumed);
+                job.journal.close();
+            }
         }
         m.commitJobs.clear();
         m.claims.clear();
@@ -1081,6 +1149,16 @@ public final class AgentManager {
         int outsideRegion;
         String firstRaw = "";
         String sampleRaw = "";
+        /** 预写日志：批次先落盘再进队列，崩溃后据此重建，不依赖 Minecraft autosave。 */
+        baocup.builder.memory.BuildJournal journal;
+        /** 已从 pending 消费的条数（写入或判定丢弃），与日志 ckpt 对应。 */
+        long consumed;
+        /** 上次写 ckpt 时的 consumed，用来节流 fsync。 */
+        long lastCheckpoint;
+        /** 归档已落盘且日志已关闭：只有此时才算真正 done。 */
+        boolean durable;
+        /** 由崩溃恢复重建的队列，用于在状态里提示需要对账。 */
+        boolean recovered;
 
         CommitJob(String taskId, String dimension) {
             this.taskId = taskId;
@@ -1144,11 +1222,28 @@ public final class AgentManager {
                 return;
             }
         }
-        CommitJob job = commitJobs.get(taskId);
+        // 背压准入：写队列已超容量就拒收这一批并通知客户端稍后重试。宁可慢，不可崩、不可丢。
+        // 客户端 submit_build 会先用 submit_admission 预检，这里是服务端最后一道闸。
+        JsonArray incomingBlocks = root.getAsJsonArray("blocks");
+        int incoming = incomingBlocks == null ? 0 : incomingBlocks.size();
+        CommitJob queued = commitJobs.get(taskId);
+        int pendingNow = queued == null ? 0 : queued.pending.size();
+        int capacity = BuilderConfig.maxPendingSubmitBlocks();
+        if (pendingNow + incoming > capacity) {
+            int retry = retryAfterMs(pendingNow + incoming - capacity);
+            log(taskId, "提交", "WARN", "写队列背压：待写 " + pendingNow + " + 本批 " + incoming
+                    + " 超过上限 " + capacity + "，已拒收；请 " + retry + "ms 后重试");
+            notifyCommitRejected(sp, taskId, "backpressure", pendingNow, capacity, retry);
+            return;
+        }
+        CommitJob job = queued;
         if (job == null) {
             job = new CommitJob(taskId, m.dimension == null || m.dimension.isBlank()
                     ? payload.dimension() : m.dimension);
             job.regionId = region.id;
+            job.journal = new baocup.builder.memory.BuildJournal(store.journalDir(), taskId);
+            job.journal.open(job.dimension, region.id, region.bounds().toArray(),
+                    Json.str(root, "summary", ""));
             commitJobs.put(taskId, job);
         } else if (!job.regionId.equals(region.id)) {
             log(taskId, "提交", "WARN", "同一提交队列不能混合区域：" + job.regionId + " / " + region.id);
@@ -1159,7 +1254,7 @@ public final class AgentManager {
             job.summary = Json.str(root, "summary", "").trim();
         }
         JsonArray blocks = root.getAsJsonArray("blocks");
-        int received = 0;
+        List<baocup.builder.memory.BuildJournal.Entry> accepted = new ArrayList<>();
         if (blocks != null) {
             for (JsonElement element : blocks) {
                 try {
@@ -1182,12 +1277,20 @@ public final class AgentManager {
                     if (job.firstRaw.isBlank()) {
                         job.firstRaw = state;
                     }
-                    job.pending.put(commitSortKey(x, y, z), new CommitBlock(x, y, z, state));
-                    received++;
+                    accepted.add(new baocup.builder.memory.BuildJournal.Entry(x, y, z, state));
                 } catch (Exception ignored) {
                     // 跳过坏条目
                 }
             }
+        }
+        // WAL：先落盘并 fsync，再进内存队列。崩溃在这一批之后任何时刻都能重建。
+        if (job.journal != null) {
+            job.journal.batch(accepted, payload.last());
+        }
+        int received = accepted.size();
+        for (var entry : accepted) {
+            job.pending.put(commitSortKey(entry.x(), entry.y(), entry.z()),
+                    new CommitBlock(entry.x(), entry.y(), entry.z(), entry.state()));
         }
         if (job.total == 0 && received > 0) {
             log(taskId, "提交", "INFO", "首个方块示例：" + job.firstRaw);
@@ -1198,6 +1301,57 @@ public final class AgentManager {
         }
         log(taskId, "提交", "INFO", "客户端提交 " + received + " 格（累计 " + job.total
                 + "），服务端排队写入世界");
+    }
+
+    /** 按全局写入速率估算「超额部分多久能写完」，给客户端一个可用的重试等待。 */
+    private static int retryAfterMs(int overCapacity) {
+        int rate = Math.max(256, BuilderConfig.globalBlocksPerTick());
+        long ms = (overCapacity * 50L) / rate + 500;
+        return (int) Math.min(15000, Math.max(500, ms));
+    }
+
+    /** 服务端拒收提交时主动通知客户端，避免「客户端以为提交了、服务端其实丢了」。 */
+    private void notifyCommitRejected(ServerPlayer sp, String taskId, String reason,
+                                      int pending, int capacity, int retry) {
+        JsonObject o = new JsonObject();
+        o.addProperty("query", "commit_rejected");
+        o.addProperty("taskId", taskId);
+        o.addProperty("reason", reason);
+        o.addProperty("pendingBlocks", pending);
+        o.addProperty("capacity", capacity);
+        o.addProperty("retryAfterMs", retry);
+        PacketDistributor.sendToPlayer(sp, new ModPackets.S2CQueryResult(taskId, Json.GSON.toJson(o)));
+    }
+
+    /**
+     * 提交准入预检：客户端在真正发方块前先问一次「现在能不能提交」。
+     * 返回待写量 / 容量 / 上一批是否落盘，让客户端把「小步频繁提交」节奏对齐到服务端写入能力。
+     */
+    private void querySubmitAdmission(ServerPlayer sp, BuildMemory m, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        CommitJob job = commitJobs.get(m.taskId);
+        int pending = job == null ? 0 : job.pending.size();
+        int capacity = BuilderConfig.maxPendingSubmitBlocks();
+        int blocks = Math.max(0, Json.integer(args, "requestedBlocks", Json.integer(args, "blocks", 0)));
+        boolean allowed = pending + blocks <= capacity;
+        out.addProperty("allowed", allowed);
+        out.addProperty("pendingBlocks", pending);
+        out.addProperty("capacity", capacity);
+        out.addProperty("requestedBlocks", blocks);
+        out.addProperty("retryAfterMs", allowed ? 0 : retryAfterMs(pending + blocks - capacity));
+        if (job != null) {
+            JsonObject previous = new JsonObject();
+            previous.addProperty("version", m.version);
+            previous.addProperty("durable", job.durable);
+            previous.addProperty("last", job.last);
+            previous.addProperty("written", job.written);
+            previous.addProperty("total", job.total);
+            out.add("previousSubmit", previous);
+        }
+        if (!allowed) {
+            out.addProperty("reason", "写队列待写 " + pending + " + 本次 " + blocks
+                    + " 超过上限 " + capacity + "；请等待写入消化或减小单次提交量");
+        }
     }
 
     private void tickClientCommits(MinecraftServer currentServer) {
@@ -1216,6 +1370,8 @@ public final class AgentManager {
         int perTask = Math.max(16, BuilderConfig.BLOCKS_PER_TICK.getAsInt());
         int share = Math.max(16, Math.min(perTask,
                 BuilderConfig.globalBlocksPerTick() / Math.max(1, waiting)));
+        // 每 tick 写入时间预算：超时就停，剩余队列下一 tick 继续。宁可慢，不可崩。
+        long deadline = System.nanoTime() + Math.max(1, BuilderConfig.writeBudgetMs()) * 1_000_000L;
         Iterator<Map.Entry<String, CommitJob>> iterator = commitJobs.entrySet().iterator();
         while (iterator.hasNext()) {
             CommitJob job = iterator.next().getValue();
@@ -1231,6 +1387,9 @@ public final class AgentManager {
             Bounds authoritativeBounds = region == null ? null : region.bounds();
             for (Map.Entry<Long, CommitBlock> entry : job.pending.entrySet()) {
                 if (processed >= budget) {
+                    break;
+                }
+                if ((processed & 63) == 0 && System.nanoTime() > deadline) {
                     break;
                 }
                 CommitBlock block = entry.getValue();
@@ -1303,10 +1462,21 @@ public final class AgentManager {
             for (Long key : done) {
                 job.pending.remove(key);
             }
+            job.consumed += done.size();
+            // 每消费 4096 条或队列清空时写一次 ckpt：恢复时据此跳过已写入的前缀。
+            if (job.journal != null && (job.pending.isEmpty()
+                    || job.consumed - job.lastCheckpoint >= 4096)) {
+                job.journal.checkpoint(job.consumed);
+                job.lastCheckpoint = job.consumed;
+            }
             if (job.last && job.pending.isEmpty()) {
                 verifyPlacements(job, level);
                 finishCommitJob(job);
                 iterator.remove();
+            }
+            if (System.nanoTime() > deadline) {
+                // 本 tick 时间预算用尽：当前任务已收尾（ckpt/归档），其余任务下一 tick 再写。
+                break;
             }
         }
     }
@@ -1395,8 +1565,13 @@ public final class AgentManager {
             switch (payload.query()) {
                 case "read_world" -> queryReadWorld(sp, m, payload.payload(), out);
                 case "survey_terrain" -> querySurveyTerrain(sp, m, payload.payload(), out);
+                case "ground_columns" -> queryGroundColumns(sp, m, payload.payload(), out);
+                case "load_world" -> queryLoadWorld(sp, m, payload.payload(), out);
+                case "submit_admission" -> querySubmitAdmission(sp, m, payload.payload(), out);
+                case "review_build" -> queryReviewBuild(sp, m, payload.payload(), out);
                 case "get_build_status" -> queryBuildStatus(taskId, out);
                 case "resume" -> queryResume(sp, taskId, payload.payload(), out);
+                case "reconcile" -> queryReconcile(sp, m, payload.payload(), out);
                 case "list_versions" -> queryListVersions(taskId, out);
                 case "revert" -> queryRevert(taskId, payload.payload(), out);
                 case "list_regions" -> {
@@ -1479,8 +1654,15 @@ public final class AgentManager {
             return;
         }
         BuildClaim claim = outcome.claim;
-        // 认领成功（含排队）才改根区：排队者先拿到几何范围，晋升后即可建模
-        m.resetRegions(bounds);
+        // 认领成功（含排队）才改根区：排队者先拿到几何范围，晋升后即可建模。
+        // 非破坏性：同一几何范围重复认领（重启后重认领 / 续租）保留已建好的区域树，
+        // 只有根区几何真的变了才重建，避免「重认领把子区域全清空」。
+        boolean sameBounds = m.bounds != null
+                && java.util.Arrays.equals(m.bounds.toArray(), bounds.toArray());
+        boolean regionsPreserved = sameBounds && !m.regions.isEmpty();
+        if (!regionsPreserved) {
+            m.resetRegions(bounds);
+        }
         m.dimension = dimension;
         saveMemory(m);
         markDirty(m.taskId);
@@ -1495,6 +1677,7 @@ public final class AgentManager {
         out.addProperty("expiresAt", claim.expiresAt);
         out.addProperty("leaseSeconds", ttl / 1000);
         out.add("bounds", Json.GSON.toJsonTree(bounds.toArray()));
+        out.addProperty("regionsPreserved", regionsPreserved);
         out.add("conflicts", claimsJson(outcome.conflicts, now));
         if (outcome.queued) {
             out.addProperty("hint", "空间被占用，已排队第 " + position + " 位；排队期间不能 submit_build。"
@@ -1569,6 +1752,397 @@ public final class AgentManager {
     }
 
     /** 分页扫描选区全部或局部真实地形；单次工作量有限，但整个选区没有体积上限。 */
+    /**
+     * 主 Agent 验收：跨区检查邻区衔接 / 错位 / 建造质量。数据源是各任务归档的建造方块（无地形噪声），
+     * 按 ACTIVE 认领逐区载入，再对相邻认领做接缝分析（X/Z 缝比高度轮廓、Y 缝比 footprint），
+     * 回报 gap / heightMismatch 数量与可修坐标，供主 Agent 派单修复或亲自补缝。
+     */
+    private void queryReviewBuild(ServerPlayer sp, BuildMemory m, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        String dimension = sp.serverLevel().dimension().location().toString();
+        int gap = Math.max(0, Math.min(8, Json.integer(args, "gap", 1)));
+        int maxSamples = Math.max(16, Math.min(4000, Json.integer(args, "maxSamples", 600)));
+        int scanBudget = Math.max(10000, Math.min(2000000, Json.integer(args, "scanBudget", 400000)));
+        List<BuildClaim> active = new ArrayList<>();
+        for (BuildClaim c : claims.active()) {
+            if (c.bounds != null && dimension.equals(c.dimension)) {
+                active.add(c);
+            }
+        }
+        out.addProperty("dimension", dimension);
+        out.addProperty("activeClaims", active.size());
+        List<ReviewRegion> regions = new ArrayList<>();
+        int scanned = 0;
+        boolean budgetHit = false;
+        for (BuildClaim c : active) {
+            ReviewRegion r = new ReviewRegion();
+            r.claim = c;
+            BuildMemory mem = memories.get(c.taskId);
+            r.version = mem == null ? 0 : mem.version;
+            if (r.version > 0) {
+                for (Placement p : loadPlacements(c.taskId, r.version)) {
+                    if (scanned >= scanBudget) {
+                        budgetHit = true;
+                        break;
+                    }
+                    scanned++;
+                    if (p == null || p.block == null || "minecraft:air".equals(p.block)
+                            || p.isEntity() || p.isEntityRemoval() || !c.bounds.contains(p.x, p.y, p.z)) {
+                        continue;
+                    }
+                    r.blocks.put(VoxelWorld.key(p.x, p.y, p.z), p);
+                    long ck = columnKey(p.x, p.z);
+                    r.colTop.merge(ck, p.y, Math::max);
+                    r.colBottom.merge(ck, p.y, Math::min);
+                    r.occupied = r.occupied == null ? new Bounds(p.x, p.y, p.z, p.x, p.y, p.z)
+                            : new Bounds(Math.min(r.occupied.x1, p.x), Math.min(r.occupied.y1, p.y),
+                                    Math.min(r.occupied.z1, p.z), Math.max(r.occupied.x2, p.x),
+                                    Math.max(r.occupied.y2, p.y), Math.max(r.occupied.z2, p.z));
+                }
+            }
+            regionQuality(r);
+            regions.add(r);
+            if (budgetHit) {
+                break;
+            }
+        }
+        out.addProperty("scannedPlacements", scanned);
+        out.addProperty("scanBudgetHit", budgetHit);
+        JsonArray regionArr = new JsonArray();
+        int unfinished = 0;
+        int totalFloating = 0;
+        for (ReviewRegion r : regions) {
+            JsonObject one = new JsonObject();
+            one.addProperty("agent", r.claim.agentName);
+            one.addProperty("taskId", r.claim.taskId);
+            one.addProperty("claimId", r.claim.id);
+            one.add("bounds", Json.GSON.toJsonTree(r.claim.bounds.toArray()));
+            one.addProperty("version", r.version);
+            one.addProperty("builtBlocks", r.blocks.size());
+            one.addProperty("floatingBlocks", r.floating);
+            one.addProperty("components", r.components);
+            one.addProperty("finished", r.blocks.size() > 0);
+            if (r.occupied != null) {
+                one.add("occupiedBounds", Json.GSON.toJsonTree(r.occupied.toArray()));
+            }
+            if (r.blocks.isEmpty()) {
+                unfinished++;
+                one.addProperty("issue", "该区尚无归档建造方块：子 Agent 未 submit_build 或未完工");
+            }
+            if (r.floating > 0) {
+                totalFloating += r.floating;
+            }
+            regionArr.add(one);
+        }
+        out.add("regions", regionArr);
+        JsonArray seamArr = new JsonArray();
+        int seamGaps = 0;
+        int seamMismatches = 0;
+        int pairs = 0;
+        for (int i = 0; i < regions.size(); i++) {
+            for (int j = i + 1; j < regions.size(); j++) {
+                ReviewRegion a = regions.get(i);
+                ReviewRegion b = regions.get(j);
+                if (a.blocks.isEmpty() || b.blocks.isEmpty()) {
+                    continue;
+                }
+                int[] ax = seamAxis(a.claim.bounds, b.claim.bounds, gap);
+                if (ax == null) {
+                    continue;
+                }
+                pairs++;
+                JsonObject seam = new JsonObject();
+                seam.addProperty("agentA", a.claim.agentName);
+                seam.addProperty("agentB", b.claim.agentName);
+                seam.addProperty("taskIdA", a.claim.taskId);
+                seam.addProperty("taskIdB", b.claim.taskId);
+                analyzeSeam(a, b, ax[0], ax[1] == 1, gap, maxSamples, seam);
+                seamGaps += Json.integer(seam, "gapColumns", 0);
+                seamMismatches += Json.integer(seam, "heightMismatchColumns", 0);
+                seamArr.add(seam);
+            }
+        }
+        out.add("seams", seamArr);
+        out.addProperty("adjacentPairs", pairs);
+        out.addProperty("seamGapColumns", seamGaps);
+        out.addProperty("seamHeightMismatchColumns", seamMismatches);
+        out.addProperty("totalFloatingBlocks", totalFloating);
+        out.addProperty("unfinishedRegions", unfinished);
+        boolean pass = seamGaps == 0 && seamMismatches == 0 && unfinished == 0 && totalFloating == 0;
+        out.addProperty("pass", pass);
+        StringBuilder advice = new StringBuilder();
+        if (active.size() < 2) {
+            advice.append("ACTIVE 认领不足 2 个，未形成分区；多 Agent 建造应先由主 Agent 划分子区并各自认领。");
+        } else if (pass) {
+            advice.append("邻区接缝对齐、无悬空、各区均已完工：验收通过。建议再 capture(mode=world, view=around) 人眼复核外观。");
+        } else {
+            advice.append("验收未通过：");
+            if (seamGaps > 0) {
+                advice.append("有 ").append(seamGaps).append(" 列邻区接缝断开（见 seams.samples 可修坐标），派对应子 Agent 补缝；");
+            }
+            if (seamMismatches > 0) {
+                advice.append("有 ").append(seamMismatches).append(" 列邻区高度错位，按 samples.offset 对齐标高；");
+            }
+            if (unfinished > 0) {
+                advice.append("有 ").append(unfinished).append(" 个子区未完工（builtBlocks=0），催办或接管；");
+            }
+            if (totalFloating > 0) {
+                advice.append("有 ").append(totalFloating).append(" 格悬空需补支撑；");
+            }
+            advice.append("修复后重新 review_build 直到 pass=true。");
+        }
+        out.addProperty("advice", advice.toString());
+    }
+
+    /** 一个认领区在验收里的干净建造数据。 */
+    private static final class ReviewRegion {
+        BuildClaim claim;
+        int version;
+        final Map<Long, Placement> blocks = new HashMap<>();
+        final Map<Long, Integer> colTop = new HashMap<>();
+        final Map<Long, Integer> colBottom = new HashMap<>();
+        Bounds occupied;
+        int floating;
+        int components;
+    }
+
+    private static long columnKey(int x, int z) {
+        return ((long) x << 32) ^ (z & 0xffffffffL);
+    }
+
+    /** 逐区质量：6 邻接连通分量数 + 悬空（无支撑路径）方块数。 */
+    private static void regionQuality(ReviewRegion r) {
+        if (r.blocks.isEmpty()) {
+            return;
+        }
+        int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        Set<Long> seen = new HashSet<>();
+        int components = 0;
+        for (Long start : r.blocks.keySet()) {
+            if (!seen.add(start)) {
+                continue;
+            }
+            components++;
+            java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
+            queue.addLast(start);
+            while (!queue.isEmpty()) {
+                long k = queue.removeFirst();
+                Placement p = r.blocks.get(k);
+                for (int[] d : dirs) {
+                    long nk = VoxelWorld.key(p.x + d[0], p.y + d[1], p.z + d[2]);
+                    if (r.blocks.containsKey(nk) && seen.add(nk)) {
+                        queue.addLast(nk);
+                    }
+                }
+            }
+        }
+        r.components = components;
+        Set<Long> supported = new HashSet<>();
+        java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
+        int bottom = r.occupied == null ? 0 : r.occupied.y1;
+        for (Map.Entry<Long, Placement> e : r.blocks.entrySet()) {
+            Placement p = e.getValue();
+            boolean below = r.blocks.containsKey(VoxelWorld.key(p.x, p.y - 1, p.z));
+            if (below || p.y == bottom) {
+                if (supported.add(e.getKey())) {
+                    queue.addLast(e.getKey());
+                }
+            }
+        }
+        while (!queue.isEmpty()) {
+            long k = queue.removeFirst();
+            Placement p = r.blocks.get(k);
+            for (int[] d : dirs) {
+                long nk = VoxelWorld.key(p.x + d[0], p.y + d[1], p.z + d[2]);
+                if (r.blocks.containsKey(nk) && supported.add(nk)) {
+                    queue.addLast(nk);
+                }
+            }
+        }
+        r.floating = r.blocks.size() - supported.size();
+    }
+
+    /** 判定两认领是否相邻：返回 {axis, aLow}（0=x/1=y/2=z，aLow=1 表示 A 在低侧），取间距最小的轴；不相邻返回 null。 */
+    private static int[] seamAxis(Bounds a, Bounds b, int gap) {
+        int[] best = null;
+        int bestDist = Integer.MAX_VALUE;
+        boolean oy = a.y1 <= b.y2 && b.y1 <= a.y2;
+        boolean oz = a.z1 <= b.z2 && b.z1 <= a.z2;
+        boolean ox = a.x1 <= b.x2 && b.x1 <= a.x2;
+        if (oy && oz) {
+            int d = b.x1 - a.x2 - 1;
+            if (d >= 0 && d <= gap && d < bestDist) {
+                bestDist = d;
+                best = new int[]{0, 1};
+            }
+            d = a.x1 - b.x2 - 1;
+            if (d >= 0 && d <= gap && d < bestDist) {
+                bestDist = d;
+                best = new int[]{0, 0};
+            }
+        }
+        if (ox && oy) {
+            int d = b.z1 - a.z2 - 1;
+            if (d >= 0 && d <= gap && d < bestDist) {
+                bestDist = d;
+                best = new int[]{2, 1};
+            }
+            d = a.z1 - b.z2 - 1;
+            if (d >= 0 && d <= gap && d < bestDist) {
+                bestDist = d;
+                best = new int[]{2, 0};
+            }
+        }
+        if (ox && oz) {
+            int d = b.y1 - a.y2 - 1;
+            if (d >= 0 && d <= gap && d < bestDist) {
+                bestDist = d;
+                best = new int[]{1, 1};
+            }
+            d = a.y1 - b.y2 - 1;
+            if (d >= 0 && d <= gap && d < bestDist) {
+                bestDist = d;
+                best = new int[]{1, 0};
+            }
+        }
+        return best;
+    }
+
+    /** 接缝分析：X/Z 缝比高度轮廓（错位），Y 缝比 footprint 覆盖（衔接），回报可修坐标。 */
+    private static void analyzeSeam(ReviewRegion a, ReviewRegion b, int axis, boolean aLow,
+                                    int gap, int maxSamples, JsonObject seam) {
+        ReviewRegion lo = aLow ? a : b;
+        ReviewRegion hi = aLow ? b : a;
+        Bounds lb = lo.claim.bounds;
+        Bounds hb = hi.claim.bounds;
+        int slab = gap + 2;
+        int aligned = 0;
+        int mismatch = 0;
+        int gapCols = 0;
+        int empty = 0;
+        int maxOffset = 0;
+        JsonArray samples = new JsonArray();
+        seam.addProperty("axis", axis == 0 ? "x" : axis == 1 ? "y" : "z");
+        seam.addProperty("lowAgent", lo.claim.agentName);
+        seam.addProperty("highAgent", hi.claim.agentName);
+        if (axis == 0 || axis == 2) {
+            int freeLo;
+            int freeHi;
+            int loFace;
+            int hiFace;
+            if (axis == 0) {
+                freeLo = Math.max(lb.z1, hb.z1);
+                freeHi = Math.min(lb.z2, hb.z2);
+                loFace = lb.x2;
+                hiFace = hb.x1;
+            } else {
+                freeLo = Math.max(lb.x1, hb.x1);
+                freeHi = Math.min(lb.x2, hb.x2);
+                loFace = lb.z2;
+                hiFace = hb.z1;
+            }
+            seam.addProperty("interfaceCoord", (loFace + hiFace) / 2);
+            if (freeLo > freeHi) {
+                seam.addProperty("gapColumns", 0);
+                seam.addProperty("heightMismatchColumns", 0);
+                seam.addProperty("note", "另两轴无重叠，不构成有效接缝");
+                return;
+            }
+            int len = freeHi - freeLo + 1;
+            int step = Math.max(1, (len + maxSamples - 1) / maxSamples);
+            for (int f = freeLo; f <= freeHi; f += step) {
+                Integer aTop = null;
+                Integer bTop = null;
+                for (int s = 0; s < slab; s++) {
+                    int lx = axis == 0 ? loFace - s : f;
+                    int lz = axis == 0 ? f : loFace - s;
+                    Integer t = lo.colTop.get(columnKey(lx, lz));
+                    if (t != null && (aTop == null || t > aTop)) {
+                        aTop = t;
+                    }
+                    int hx = axis == 0 ? hiFace + s : f;
+                    int hz = axis == 0 ? f : hiFace + s;
+                    t = hi.colTop.get(columnKey(hx, hz));
+                    if (t != null && (bTop == null || t > bTop)) {
+                        bTop = t;
+                    }
+                }
+                int ix = axis == 0 ? (loFace + hiFace) / 2 : f;
+                int iz = axis == 0 ? f : (loFace + hiFace) / 2;
+                if (aTop != null && bTop != null) {
+                    int diff = Math.abs(aTop - bTop);
+                    if (diff > 1) {
+                        mismatch++;
+                        maxOffset = Math.max(maxOffset, diff);
+                        addSeamSample(samples, ix, Math.max(aTop, bTop), iz, "heightMismatch", diff, aTop, bTop);
+                    } else {
+                        aligned++;
+                    }
+                } else if (aTop != null || bTop != null) {
+                    gapCols++;
+                    addSeamSample(samples, ix, aTop != null ? aTop : bTop, iz, "gap", 0,
+                            aTop == null ? -1 : aTop, bTop == null ? -1 : bTop);
+                } else {
+                    empty++;
+                }
+            }
+        } else {
+            int xLo = Math.max(lb.x1, hb.x1);
+            int xHi = Math.min(lb.x2, hb.x2);
+            int zLo = Math.max(lb.z1, hb.z1);
+            int zHi = Math.min(lb.z2, hb.z2);
+            seam.addProperty("interfaceCoord", (lb.y2 + hb.y1) / 2);
+            if (xLo > xHi || zLo > zHi) {
+                seam.addProperty("gapColumns", 0);
+                seam.addProperty("heightMismatchColumns", 0);
+                seam.addProperty("note", "footprint 无重叠，不构成有效接缝");
+                return;
+            }
+            int area = (xHi - xLo + 1) * (zHi - zLo + 1);
+            int step = Math.max(1, (int) Math.ceil(Math.sqrt((double) area / maxSamples)));
+            int iy = (lb.y2 + hb.y1) / 2;
+            for (int x = xLo; x <= xHi; x += step) {
+                for (int z = zLo; z <= zHi; z += step) {
+                    long ck = columnKey(x, z);
+                    Integer lt = lo.colTop.get(ck);
+                    Integer hb2 = hi.colBottom.get(ck);
+                    boolean lp = lt != null && lt >= lb.y2 - slab + 1;
+                    boolean hp = hb2 != null && hb2 <= hb.y1 + slab - 1;
+                    if (lp && hp) {
+                        aligned++;
+                    } else if (lp || hp) {
+                        gapCols++;
+                        addSeamSample(samples, x, iy, z, "gap", 0, lp ? 1 : 0, hp ? 1 : 0);
+                    } else {
+                        empty++;
+                    }
+                }
+            }
+        }
+        seam.addProperty("alignedColumns", aligned);
+        seam.addProperty("heightMismatchColumns", mismatch);
+        seam.addProperty("gapColumns", gapCols);
+        seam.addProperty("emptyColumns", empty);
+        seam.addProperty("maxOffset", maxOffset);
+        seam.add("samples", samples);
+        seam.addProperty("verdict", mismatch == 0 && gapCols == 0 ? "connected"
+                : mismatch > 0 ? "misaligned" : "disconnected");
+    }
+
+    private static void addSeamSample(JsonArray samples, int x, int y, int z,
+                                      String kind, int offset, int aTop, int bTop) {
+        if (samples.size() >= 32) {
+            return;
+        }
+        JsonObject s = new JsonObject();
+        s.add("pos", Json.GSON.toJsonTree(new int[]{x, y, z}));
+        s.addProperty("kind", kind);
+        s.addProperty("offset", offset);
+        s.addProperty("lowTop", aTop);
+        s.addProperty("highTop", bTop);
+        samples.add(s);
+    }
+
     private void queryReadWorld(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
         JsonObject args = parseObject(payload);
         Bounds box = memory.activeRegion().bounds();
@@ -1601,6 +2175,7 @@ public final class AgentManager {
         }
         int limit = Math.max(1, Math.min(8192, Json.integer(args, "limit", 4096)));
         int scanBudget = Math.max(256, Math.min(131072, Json.integer(args, "scanBudget", 32768)));
+        scanBudget = Math.min(scanBudget, BuilderConfig.maxLoadedWorldBlocks());
         long x = box.x1;
         long y = box.y1;
         long z = box.z1;
@@ -1713,6 +2288,97 @@ public final class AgentManager {
         TerrainSurvey.survey(player.serverLevel(), box, args, out);
     }
 
+    /** 逐列精确地表（1 格 groundY/surface/water），供地基/平整/墙体做地形自适应。 */
+    private void queryGroundColumns(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        Bounds box = memory.activeRegion().bounds();
+        String regionId = Json.str(args, "regionId", "");
+        if (!regionId.isBlank()) {
+            BuildRegion selected = memory.region(regionId);
+            if (selected == null) {
+                out.addProperty("error", "区域不存在：" + regionId);
+                return;
+            }
+            box = selected.bounds();
+        }
+        if (args.has("region")) {
+            try {
+                box = boundsArgument(args, "region");
+            } catch (Exception e) {
+                out.addProperty("error", e.getMessage());
+                return;
+            }
+        } else if (Json.bool(args, "root", false)) {
+            box = memory.bounds;
+        }
+        // columns 自己解析 args.bounds / args.footprint；这里把已解析的区域作为兜底。
+        TerrainSurvey.columns(player.serverLevel(), args, box, out);
+    }
+
+    /**
+     * 显式载入真实世界区块：让后续 read_world / resume(mode=world) / reconcile 能读到真实方块。
+     * 只载入服务端区块；客户端是否可见仍取决于视距。单次有体积与区块数上限，避免一次性加载过大。
+     */
+    private void queryLoadWorld(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        Bounds box = memory.activeRegion().bounds();
+        String regionId = Json.str(args, "regionId", "");
+        if (!regionId.isBlank()) {
+            BuildRegion selected = memory.region(regionId);
+            if (selected == null) {
+                out.addProperty("error", "区域不存在：" + regionId);
+                return;
+            }
+            box = selected.bounds();
+        }
+        if (args.has("region")) {
+            try {
+                box = boundsArgument(args, "region");
+            } catch (Exception e) {
+                out.addProperty("error", e.getMessage());
+                return;
+            }
+        } else if (Json.bool(args, "root", false)) {
+            box = memory.bounds;
+        }
+        if (box == null) {
+            out.addProperty("error", "请先选择根建造区或提供 region/regionId");
+            return;
+        }
+        if (memory.bounds == null || !memory.bounds.contains(box)) {
+            out.addProperty("error", "载入范围必须位于根建造区内");
+            return;
+        }
+        long volume = box.volume();
+        int maxBlocks = BuilderConfig.maxLoadedWorldBlocks();
+        if (volume > maxBlocks) {
+            out.addProperty("error", "载入体积 " + volume + " 超过单次上限 " + maxBlocks
+                    + "（limits.maxLoadedWorldBlocks），请分区载入");
+            return;
+        }
+        int cx1 = box.x1 >> 4, cx2 = box.x2 >> 4;
+        int cz1 = box.z1 >> 4, cz2 = box.z2 >> 4;
+        long chunks = (long) (cx2 - cx1 + 1) * (cz2 - cz1 + 1);
+        if (chunks > 4096) {
+            out.addProperty("error", "需载入 " + chunks + " 个区块，超过单次 4096 上限，请缩小范围");
+            return;
+        }
+        var level = player.serverLevel();
+        int loaded = 0;
+        for (int cx = cx1; cx <= cx2; cx++) {
+            for (int cz = cz1; cz <= cz2; cz++) {
+                level.getChunkSource().getChunk(cx, cz, true);
+                loaded++;
+            }
+        }
+        out.addProperty("loadedChunks", loaded);
+        out.addProperty("volume", volume);
+        out.addProperty("columns", (long) box.sizeX() * box.sizeZ());
+        out.add("bounds", Json.GSON.toJsonTree(box.toArray()));
+        out.addProperty("note", "服务端区块已载入；read_world / resume(mode=world) / reconcile 现在可读到真实方块。"
+                + "客户端截图是否可见仍取决于视距。");
+    }
+
     private void queryBuildStatus(String taskId, JsonObject out) {
         BuildMemory m = memories.get(taskId);
         if (m == null) {
@@ -1727,15 +2393,137 @@ public final class AgentManager {
         out.addProperty("blocksPlacedTotal", m.blocksPlacedTotal);
         out.addProperty("pendingWrites", pending);
         out.addProperty("writing", pending > 0);
-        out.addProperty("done", "DONE".equals(m.status) && pending == 0);
+        out.addProperty("pendingCapacity", BuilderConfig.maxPendingSubmitBlocks());
+        out.addProperty("throttled", pending >= BuilderConfig.maxPendingSubmitBlocks());
+        // done 只在「队列清空 + 归档已落盘」时为真：崩溃安全语义下，
+        // 仅仅世界写完不算完成，必须 WAL 已关闭、方块图已归档。
+        boolean durable = job == null || job.durable;
+        out.addProperty("durable", durable && pending == 0);
+        out.addProperty("done", "DONE".equals(m.status) && pending == 0 && durable);
         if (job != null) {
             out.addProperty("received", job.total);
             out.addProperty("written", job.written);
             out.addProperty("vanished", job.vanished);
+            out.addProperty("journalPending", !job.durable);
+            out.addProperty("recoveredFromJournal", job.recovered);
         }
     }
 
-    /** 回读归档版本，客户端重启后用它恢复本地 VoxelWorld。 */
+    /**
+     * 对账：拿归档方块图逐格比对真实世界，返回缺失 / 被改 / 未加载的坐标。
+     *
+     * <p>这是「崩溃后确定性补差」的入口：生成器是确定性的，但世界可能回滚到 autosave。
+     * 与其让 Agent 凭记忆重建，不如直接 diff(归档, 世界) 并把缺失部分重新排队。
+     * {@code repair=true} 时把缺失方块写回队列（走同一套 WAL + 预算），幂等可重复调用。
+     */
+    private void queryReconcile(ServerPlayer player, BuildMemory m, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        int version = Json.integer(args, "version", m.version);
+        String regionId = Json.str(args, "regionId", "");
+        Bounds filter = null;
+        if (!regionId.isBlank()) {
+            BuildRegion region = m.region(regionId);
+            if (region == null) {
+                out.addProperty("error", "区域不存在：" + regionId);
+                return;
+            }
+            filter = region.bounds();
+        }
+        List<Placement> archive = loadPlacements(m.taskId, version);
+        if (archive.isEmpty()) {
+            out.addProperty("error", "该版本没有归档方块图，无法对账：v" + version);
+            return;
+        }
+        var level = player == null ? null : player.serverLevel();
+        if (level == null) {
+            out.addProperty("error", "无法解析玩家所在维度");
+            return;
+        }
+        int match = 0;
+        int unloaded = 0;
+        List<CommitBlock> missing = new ArrayList<>();
+        JsonArray samples = new JsonArray();
+        int limit = Math.max(1, Math.min(2000, Json.integer(args, "sampleLimit", 200)));
+        for (Placement p : archive) {
+            if (filter != null && !filter.contains(p.x, p.y, p.z)) {
+                continue;
+            }
+            BlockPos pos = new BlockPos(p.x, p.y, p.z);
+            if (!level.isLoaded(pos)) {
+                unloaded++;
+                continue;
+            }
+            String wanted = p.state == null || p.state.isBlank() ? p.block : p.block + "[" + p.state + "]";
+            var actual = level.getBlockState(pos);
+            String actualId = String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
+                    .getKey(actual.getBlock()));
+            String wantedBase = p.block.contains(":") ? p.block.substring(p.block.indexOf(':') + 1) : p.block;
+            if (actualId.equals(wantedBase) || actualId.equals(p.block)) {
+                match++;
+                continue;
+            }
+            missing.add(new CommitBlock(p.x, p.y, p.z, wanted));
+            if (samples.size() < limit) {
+                JsonObject one = new JsonObject();
+                one.addProperty("x", p.x);
+                one.addProperty("y", p.y);
+                one.addProperty("z", p.z);
+                one.addProperty("expected", wanted);
+                one.addProperty("actual", actual.isAir() ? "minecraft:air" : actualId);
+                samples.add(one);
+            }
+        }
+        out.addProperty("version", version);
+        out.addProperty("archiveBlocks", archive.size());
+        out.addProperty("matched", match);
+        out.addProperty("missing", missing.size());
+        out.addProperty("unloaded", unloaded);
+        out.add("samples", samples);
+        boolean repair = Json.bool(args, "repair", false);
+        if (repair && !missing.isEmpty()) {
+            CommitJob job = commitJobs.get(m.taskId);
+            if (job == null) {
+                job = new CommitJob(m.taskId, m.dimension);
+                job.regionId = regionId.isBlank() ? m.activeRegionId : regionId;
+                job.journal = new baocup.builder.memory.BuildJournal(store.journalDir(), m.taskId);
+                job.journal.open(m.dimension, job.regionId,
+                        filter == null ? null : filter.toArray(), "对账补差 v" + version);
+                commitJobs.put(m.taskId, job);
+            }
+            List<baocup.builder.memory.BuildJournal.Entry> entries = new ArrayList<>();
+            for (CommitBlock block : missing) {
+                job.pending.put(commitSortKey(block.x(), block.y(), block.z()), block);
+                entries.add(new baocup.builder.memory.BuildJournal.Entry(
+                        block.x(), block.y(), block.z(), block.fullState()));
+            }
+            job.journal.batch(entries, true);
+            job.total += missing.size();
+            job.last = true;
+            m.status = "BUILDING";
+            m.stage = "对账补差 · v" + version;
+            out.addProperty("repairQueued", missing.size());
+            log(m.taskId, "提交", "WARN", "对账发现 " + missing.size()
+                    + " 格与归档不一致，已重新排队补写（幂等，可重复调用）");
+        } else {
+            out.addProperty("repairQueued", 0);
+        }
+        out.addProperty("hint", missing.isEmpty()
+                ? "世界与归档一致，无需补差"
+                : "传 repair=true 可把缺失方块重新排队写回；未加载区块请先靠近或 load_world");
+    }
+
+    /**
+     * 回读方块图，客户端重启后用它恢复本地 VoxelWorld。
+     *
+     * <p>{@code mode} 显式决定数据来源，不再靠「归档为空就偷偷扫世界」的隐式回退：
+     * <ul>
+     *   <li>{@code archive}（默认）：只读归档版本；</li>
+     *   <li>{@code world}：确定性扫描指定区域的真实世界，按列用高度图界定 Y 范围，
+     *       并回报未加载列数 —— 大盒不会再静默返回 0；</li>
+     *   <li>{@code auto}：归档优先，归档为空再扫世界。</li>
+     * </ul>
+     * {@code regionId} 写错时直接报错，绝不静默回落到 root。
+     */
     private void queryResume(ServerPlayer player, String taskId, String payload, JsonObject out) {
         BuildMemory m = memories.get(taskId);
         if (m == null) {
@@ -1743,39 +2531,77 @@ public final class AgentManager {
             return;
         }
         JsonObject args = parseObject(payload);
-        BuildRegion region = m.region(Json.str(args, "regionId", m.activeRegionId));
-        Bounds filter = region == null ? m.activeRegion().bounds() : region.bounds();
-        List<Placement> placements = loadPlacements(taskId, m.version);
+        String requestedRegion = Json.str(args, "regionId", m.activeRegionId);
+        BuildRegion region = m.region(requestedRegion);
+        if (region == null) {
+            out.addProperty("error", "区域不存在：" + requestedRegion + "（不会回落到 root）");
+            return;
+        }
+        Bounds filter = region.bounds();
+        String mode = Json.str(args, "mode", "auto").trim().toLowerCase();
+        if (!mode.equals("archive") && !mode.equals("world") && !mode.equals("auto")) {
+            out.addProperty("error", "mode 只能是 archive / world / auto");
+            return;
+        }
+        int version = Json.integer(args, "version", m.version);
         List<Placement> matches = new ArrayList<>();
-        for (Placement placement : placements) {
-            if (filter != null && filter.contains(placement.x, placement.y, placement.z)) {
-                matches.add(placement);
+        String source = "archive";
+        if (!mode.equals("world")) {
+            for (Placement placement : loadPlacements(taskId, version)) {
+                if (filter == null || filter.contains(placement.x, placement.y, placement.z)) {
+                    matches.add(placement);
+                }
             }
         }
-        // 归档为空时（例如修复前已建造、或方块直接写进世界但未归档）回退扫描真实世界，
-        // 让局部预览 / resume 对"已经造好的区域"依然可用。仅扫描已加载区块、限定体积避免卡顿。
-        if (matches.isEmpty() && filter != null && player != null) {
-            long volume = filter.volume();
-            if (volume > 0 && volume <= 2_000_000L) {
-                var level = player.serverLevel();
-                for (int x = filter.x1; x <= filter.x2; x++) {
-                    for (int z = filter.z1; z <= filter.z2; z++) {
-                        for (int y = filter.y1; y <= filter.y2; y++) {
-                            BlockPos pos = new BlockPos(x, y, z);
-                            if (!level.isLoaded(pos)) {
-                                continue;
-                            }
-                            var state = level.getBlockState(pos);
-                            if (state.isAir()) {
-                                continue;
-                            }
-                            String base = String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
-                                    .getKey(state.getBlock()));
-                            matches.add(new Placement(x, y, z, base, ""));
+        int unloadedColumns = 0;
+        int scannedColumns = 0;
+        boolean truncated = false;
+        if ((mode.equals("world") || (mode.equals("auto") && matches.isEmpty()))
+                && filter != null && player != null) {
+            source = "world";
+            matches.clear();
+            var level = player.serverLevel();
+            int maxBlocks = Math.max(1024, Math.min(2_000_000,
+                    Json.integer(args, "maxBlocks", 400_000)));
+            maxBlocks = Math.min(maxBlocks, BuilderConfig.maxLoadedWorldBlocks());
+            // 按列扫描：先用高度图把 Y 范围收窄到「地表以下 8 格 ~ 区域顶」，
+            // 避免整盒体积遍历；未加载的列单独计数，不再表现为「返回 0」。
+            outer:
+            for (int x = filter.x1; x <= filter.x2; x++) {
+                for (int z = filter.z1; z <= filter.z2; z++) {
+                    BlockPos surface = new BlockPos(x, level.getMaxBuildHeight() - 1, z);
+                    if (!level.isLoaded(surface)) {
+                        unloadedColumns++;
+                        continue;
+                    }
+                    scannedColumns++;
+                    int ground = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types
+                            .MOTION_BLOCKING_NO_LEAVES, x, z);
+                    int from = Math.max(filter.y1, Math.min(filter.y2, ground - 8));
+                    for (int y = from; y <= filter.y2; y++) {
+                        var state = level.getBlockState(new BlockPos(x, y, z));
+                        if (state.isAir()) {
+                            continue;
+                        }
+                        String base = String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
+                                .getKey(state.getBlock()));
+                        matches.add(new Placement(x, y, z, base, ""));
+                        if (matches.size() >= maxBlocks) {
+                            truncated = true;
+                            break outer;
                         }
                     }
                 }
             }
+        }
+        out.addProperty("source", source);
+        out.addProperty("scannedColumns", scannedColumns);
+        out.addProperty("unloadedColumns", unloadedColumns);
+        out.addProperty("truncated", truncated);
+        if (source.equals("world") && matches.isEmpty()) {
+            out.addProperty("hint", unloadedColumns > 0
+                    ? "该区域有 " + unloadedColumns + " 列区块未加载：请先靠近，或用 load_world 加载后再读"
+                    : "该区域真实世界没有非空气方块");
         }
         int offset = Math.max(0, Json.integer(args, "offset", 0));
         int limit = Math.max(1, Math.min(8192, Json.integer(args, "limit", 4096)));
@@ -1886,6 +2712,12 @@ public final class AgentManager {
         }
         saveMemory(m);
         markDirty(job.taskId);
+        // 归档方块图与任务记忆都已落盘，才关闭并删除 WAL。
+        // 此后即使世界回滚到 autosave，也能用归档 + reconcile 确定性补差。
+        if (job.journal != null) {
+            job.journal.done(m.version, job.written);
+        }
+        job.durable = true;
         StringBuilder report = new StringBuilder()
                 .append("外部 Agent 建造完成 v").append(m.version).append("：实际写入 ")
                 .append(job.written).append(" 格 / 收到 ").append(job.total).append(" 格");
@@ -1953,6 +2785,41 @@ public final class AgentManager {
             return level == null ? server.overworld() : level;
         } catch (Exception e) {
             return server.overworld();
+        }
+    }
+
+    /**
+     * 玩家掉线 / 退出：立刻回收其名下所有空间认领，而不是等 300 秒租约到期。
+     *
+     * <p>实测问题：客户端重启后 agentId 变了，旧认领仍以 ACTIVE 占着空间，
+     * QA 的新认领只能排在一个已经死掉的 Agent 后面。这里按任务归属即时释放并晋升排队者。
+     * 未完成提交不受影响 —— WAL 已经落盘，重启后会自动补写。
+     */
+    public void onPlayerLogout(Player player) {
+        if (server == null || player == null) {
+            return;
+        }
+        String uuid = player.getUUID().toString();
+        long now = System.currentTimeMillis();
+        List<BuildClaim> mine = new ArrayList<>();
+        for (BuildClaim claim : claims.all()) {
+            BuildMemory m = memories.get(claim.taskId);
+            if (m != null && uuid.equals(m.ownerUuid)) {
+                mine.add(claim);
+            }
+        }
+        for (BuildClaim claim : mine) {
+            List<BuildClaim> promoted = new ArrayList<>();
+            claims.release(claim.id, claim.taskId, "owner_offline", now, promoted);
+            log(claim.taskId, "认领", "WARN", "玩家离线，认领 " + claim.id
+                    + " 已即时释放（不必等租约到期）；未完成提交由 WAL 在重启后补写");
+            for (BuildClaim up : promoted) {
+                if (memories.containsKey(up.taskId)) {
+                    log(up.taskId, "认领", "INFO", "空间已腾出，排队认领 " + up.id + " 晋升为 ACTIVE");
+                    markDirty(up.taskId);
+                }
+            }
+            markDirty(claim.taskId);
         }
     }
 

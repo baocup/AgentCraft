@@ -51,6 +51,18 @@ public final class VisualInspection {
     public static Batch capture(String taskId, int version, Bounds bounds,
                                 List<Placement> placements, List<CameraPose> poses,
                                 Path outputDir, int width, int height, String filePrefix) {
+        return capture(taskId, version, bounds, placements, poses, outputDir, width, height,
+                filePrefix, false, 0, 0);
+    }
+
+    /**
+     * mode=world：terrainRendered=true 表示真实地形已合并进渲染，回执/报告必须如实说明；
+     * terrainBlocks / unloadedColumns 用于说明渲染覆盖范围与缺失区块。
+     */
+    public static Batch capture(String taskId, int version, Bounds bounds,
+                                List<Placement> placements, List<CameraPose> poses,
+                                Path outputDir, int width, int height, String filePrefix,
+                                boolean terrainRendered, int terrainBlocks, int unloadedColumns) {
         Batch batch = new Batch();
         Map<Long, Placement> voxels = new LinkedHashMap<>();
         for (Placement placement : placements) {
@@ -71,8 +83,18 @@ public final class VisualInspection {
         report.append("视觉检查 v").append(version).append("：").append(poses.size())
                 .append(" 台独立虚拟相机，").append(width).append("×").append(height)
                 .append(" 高清离屏渲染（含方块边缘细节，非玩家截图）\n");
-        report.append("渲染边界：画面仅包含本次建造生成的建筑方块；天空渐变与绿色棋盘格草地为占位背景，"
-                + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照均未渲染，不得据此判断周边环境。\n");
+        if (terrainRendered) {
+            report.append("渲染边界：建筑方块 + 真实地形（").append(terrainBlocks)
+                    .append(" 格地表）已合并渲染，可据此判断建筑与周边环境的关系；")
+                    .append("植被以方块近似、实体 / 光照未渲染。\n");
+            if (unloadedColumns > 0) {
+                report.append("注意：有 ").append(unloadedColumns)
+                        .append(" 列因区块未加载缺失地形，画面边缘可能露出占位基准面；可先 load_world 再拍。\n");
+            }
+        } else {
+            report.append("渲染边界：画面仅包含本次建造生成的建筑方块；天空渐变与绿色棋盘格草地为占位背景，"
+                    + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照均未渲染，不得据此判断周边环境。\n");
+        }
         for (int i = 0; i < poses.size(); i++) {
             CameraPose pose = poses.get(i);
             VisualRenderer.Frame frame = i < frames.size() ? frames.get(i) : null;

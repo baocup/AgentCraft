@@ -125,6 +125,11 @@ public final class VoxelWorld {
         return voxels.size();
     }
 
+    /** 清空整个局部体素表（先提交再清空）：不影响服务端世界与已提交版本。 */
+    public void clear() {
+        voxels.clear();
+    }
+
     /** 空气体素只是「删除墓碑」，不是真实方块；统计与展示一律排除。 */
     public static boolean isAir(Voxel v) {
         return v != null && ("minecraft:air".equals(v.block()) || "air".equals(v.block()));

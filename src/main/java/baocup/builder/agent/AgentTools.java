@@ -96,6 +96,10 @@ public final class AgentTools {
                     直接放置单个方块或一批方块（最细粒度的建模方式）。
                     blocks 是 [x,y,z,"minecraft:..."] 的四元数组，坐标为绝对世界整数坐标。
                     越界、非整数、y 超范围、非法方块 id 会被拒绝并在结果里逐条回报，不会静默改动。
+                    单次写入上限 agentMaxBlocksPerCall（默认 60000 格），超出回报为 rejected，请分批；
+                    本地体素总量达 maxLocalVoxelsPerAgent（默认 300000）后拒绝继续写入，先 submit_build 再 clear_local。
+                    多 Agent（≥2 个注册 Agent）并行时禁止直接在根区建模：必须先 create_region 划出互不重叠的子区
+                    并 focus_region 聚焦，否则会被拒绝（force=true 可临时绕过，不推荐）；建造完成后由主 Agent review_build 验收。
                     结果会返回本次真正写入的格子数、被拒条目、实际写入坐标范围与当前总格数，请据此核对。
                     """, """
                     {"type":"object","properties":{
@@ -111,6 +115,10 @@ public final class AgentTools {
                     """ + EXPRESSION_SYNTAX + "\n" + SHORTCUT_SHAPES + """
                     mode=set 覆盖、add 只填空气、erase 清空、replace 只替换指定旧方块；
                     shell=true 时只保留外表面（挖空内部）。region 会被裁剪到选区并回报实际范围。
+                    单次候选枚举上限 agentMaxCellsPerCall（默认 200000 格）、写入上限 agentMaxBlocksPerCall（默认 60000 格），
+                    超限会 truncated / rejected，请把大区域拆成多次调用。
+                    多 Agent（≥2 个注册 Agent）并行时禁止直接在根区建模：必须先 create_region 划出互不重叠的子区
+                    并 focus_region 聚焦，否则会被拒绝（force=true 可临时绕过，不推荐）；建造完成后由主 Agent review_build 验收。
                     结果同样返回实际写入坐标范围、格数、被拒原因与当前总格数。
                     """, """
                     {"type":"object","properties":{
@@ -133,15 +141,21 @@ public final class AgentTools {
                     },"required":["region","block"]}
                     """),
             new Tool(REMOVE_BLOCKS, """
-                    局部删除方块，用于修正出错的小区域，**不要用它清空整栋建筑重来**。
+                    删除方块，用于修正出错的小区域，**不要用它清空整栋建筑重来**。
                     可以给出 blocks 坐标列表，或给出 region + where / shape 只删满足条件的格子。
                     也可以按方块类型删除：block="minecraft:oak_log"（或 blockIds 数组），
                     单独使用时删除本地世界里所有该类型方块，配合 region/where 时只删交集。
                     只给 region 而不给 where / shape / block 会被拒绝（防止误删整片）；
-                    确实要清空整个 region 时显式传 all=true。单次删除有格数上限，超出会回报为 rejected。
+                    确实要清空整个 region 时显式传 all=true。
+                    scope=session（默认）只删本地体素，删除会以 minecraft:air 在下次 submit_build 传播到世界；
+                    scope=world 直接清除真实世界方块（含自然地形）：把目标格写成空气墓碑并自动 submit_build，
+                    回执 removedWorldBlocks；scope=world + all=true 还需 confirm=true 防误删整片。
+                    单次删除上限 agentMaxBlocksPerCall（默认 60000 格），超出回报为 rejected，请分批。
                     删除前建议先 read_state(detail=region) 确认范围；结果回报实际删除数与剩余总格数。
                     """, """
                     {"type":"object","properties":{
+                      "scope":{"type":"string","enum":["session","world"],
+                        "description":"session=只删本地（默认）；world=清除真实世界方块并自动提交"},
                       "blocks":{"type":"array","items":{"type":"array","minItems":3,"maxItems":3},
                         "description":"[x,y,z] 绝对坐标列表"},
                       "region":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6},
@@ -151,7 +165,8 @@ public final class AgentTools {
                       "block":{"type":"string","description":"只删这个方块 id；单独用可清掉该类型的所有格子"},
                       "blockIds":{"type":"array","items":{"type":"string"},
                         "description":"一次删多种方块 id"},
-                      "all":{"type":"boolean","description":"确要清空整个 region 时显式设为 true，默认 false"}
+                      "all":{"type":"boolean","description":"确要清空整个 region 时显式设为 true，默认 false"},
+                      "confirm":{"type":"boolean","description":"scope=world + all=true 时必须再传 true 才执行"}
                     },"required":[]}
                     """),
             new Tool(CAPTURE, """
@@ -167,14 +182,21 @@ public final class AgentTools {
                     不填 cameras 时才用 view 的预设环绕 / 俯视 / 人眼机位；view=none 表示只用 cameras。
                     回执会给出每台相机的实际绝对坐标、yaw/pitch/fov，以及是否落在实心方块内。
 
-                    照片是软件离屏渲染：只包含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，
+                    照片是软件离屏渲染。mode=session（默认）只包含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，
                     真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，严禁据此判断周边环境。
+                    mode=world 会先采样建筑周边真实地形（margin 外扩格数、terrainBudget 采样上限）再合并渲染，
+                    回执 terrainRendered=true / terrainBlocks / unloadedColumns，可据此判断建筑与周边环境的关系；
+                    unloadedColumns>0 说明有区块未加载，先 load_world 再拍。植被以方块近似、实体 / 光照仍未渲染。
                     MCP 只回文本、不回传图片字节：照片一律落盘，回执给 captureDir 与 photoPaths
                     （可直接读取的绝对路径）与 localReport 统计。环境能读本地文件时请自行打开 PNG 核对，
                     否则用 read_state 核对建筑状态，不要反复等待照片。
                     建议大形体搭完拍一次、室内搭完放相机进去拍一次、修正后再整体拍一次。
                     """, """
                     {"type":"object","properties":{
+                      "mode":{"type":"string","enum":["session","world"],
+                        "description":"session=只渲染本次建造方块（占位背景）；world=合并真实地形渲染，默认 session"},
+                      "margin":{"type":"integer","description":"mode=world 时建筑周边外扩采样格数，默认 12，上限 64"},
+                      "terrainBudget":{"type":"integer","description":"mode=world 时地形采样格数上限，默认 150000"},
                       "cameras":{"type":"array","description":"自定义机位数组，可一次拍多台；坐标是绝对世界坐标，允许小数",
                         "items":{"type":"object","properties":{
                           "name":{"type":"string","description":"机位名，会写在照片元数据与回执里"},

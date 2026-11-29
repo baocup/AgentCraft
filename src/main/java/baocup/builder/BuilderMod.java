@@ -105,4 +105,10 @@ public class BuilderMod {
     public void onServerTick(ServerTickEvent.Post event) {
         AgentManager.get().tick(event.getServer());
     }
+
+    /** 玩家退出即时回收其空间认领，避免死 Agent 占位把后来者挡在队列里。 */
+    @SubscribeEvent
+    public void onPlayerLoggedOut(net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent event) {
+        AgentManager.get().onPlayerLogout(event.getEntity());
+    }
 }

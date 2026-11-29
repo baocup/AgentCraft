@@ -38,6 +38,19 @@ public final class BuilderConfig {
     /** 多 Agent：全服每 tick 写入方块总预算，在各 Agent 提交队列间公平轮转。 */
     public static final ModConfigSpec.IntValue GLOBAL_BLOCKS_PER_TICK;
 
+    /**
+     * 准入与背压：宁可慢，不可崩、不可丢。
+     * 实测 5 路 Agent 各持 20 万–100 万格本地世界 + 一次载入 150 万格 + 每 tick 4096 格写入，
+     * 直接 Can't keep up! 141 ticks behind 后崩溃。这里在入口就限制体量，而不是等崩。
+     */
+    public static final ModConfigSpec.IntValue MAX_CONCURRENT_AGENTS;
+    /** 多 Agent（≥2 个注册 Agent）时强制划分子区域：禁止直接在根区建模，必须先 create_region + focus_region。 */
+    public static final ModConfigSpec.BooleanValue REQUIRE_SUBREGIONS_MULTIAGENT;
+    public static final ModConfigSpec.IntValue MAX_LOCAL_VOXELS_PER_AGENT;
+    public static final ModConfigSpec.IntValue MAX_LOADED_WORLD_BLOCKS;
+    public static final ModConfigSpec.IntValue MAX_PENDING_SUBMIT_BLOCKS;
+    public static final ModConfigSpec.IntValue WRITE_BUDGET_MS;
+
     public static final ModConfigSpec SPEC;
 
     static {
@@ -89,6 +102,28 @@ public final class BuilderConfig {
         GLOBAL_BLOCKS_PER_TICK = B.comment("多 Agent 全服每 tick 写入方块的总预算，在所有提交队列间公平轮转；"
                         + "单 Agent 时仍按 blocksPerTick 写入，Agent 越多越要防止写爆服务端")
                 .defineInRange("globalBlocksPerTick", 4096, 16, 65536);
+        B.pop();
+
+        B.comment("准入与背压：宁可慢，不可崩、不可丢。超限在入口就拒绝并给出可执行建议").push("limits");
+        MAX_CONCURRENT_AGENTS = B.comment("同时在线的外部 Agent 上限；超过则 agent_register 直接拒绝，"
+                        + "而不是让 5 路各持百万格本地世界把客户端压崩")
+                .defineInRange("maxConcurrentAgents", 3, 1, 16);
+        REQUIRE_SUBREGIONS_MULTIAGENT = B.comment("多 Agent（≥2 个注册 Agent）并行建造时强制划分子区域："
+                        + "禁止直接在根区 place_blocks / draw_shape / build_component / replay_intents，"
+                        + "必须先 create_region 划出互不重叠的子区并 focus_region 聚焦；根区只作工程总范围。"
+                        + "单次调用传 force=true 可临时绕过（不推荐）。单 Agent / 魔杖路径不受影响")
+                .define("requireSubregionsMultiAgent", true);
+        MAX_LOCAL_VOXELS_PER_AGENT = B.comment("单个 Agent 本地 VoxelWorld 的体素上限；"
+                        + "达到后拒绝继续写入，提示先 submit 落盘再清空局部世界")
+                .defineInRange("maxLocalVoxelsPerAgent", 300000, 10000, 4000000);
+        MAX_LOADED_WORLD_BLOCKS = B.comment("load_world / read_world / resume(mode=world) 单次载入真实世界的方块上限")
+                .defineInRange("maxLoadedWorldBlocks", 400000, 10000, 4000000);
+        MAX_PENDING_SUBMIT_BLOCKS = B.comment("单个任务待写入队列的背压阈值；超过则 submit_build 返回 throttle=true "
+                        + "与 retryAfterMs，让 Agent 减速而不是无限堆积")
+                .defineInRange("maxPendingSubmitBlocks", 200000, 1000, 4000000);
+        WRITE_BUDGET_MS = B.comment("服务端每 tick 用于写方块的时间预算（毫秒）；超出立即停写，"
+                        + "下一 tick 继续，避免 Can't keep up 累积到崩溃")
+                .defineInRange("writeBudgetMs", 20, 2, 200);
         B.pop();
 
         SPEC = B.build();
@@ -147,5 +182,29 @@ public final class BuilderConfig {
     /** view=around 的默认机位数。 */
     public static int visionInspectionImages() {
         return VISION_INSPECTION_IMAGES.getAsInt();
+    }
+
+    public static int maxConcurrentAgents() {
+        return MAX_CONCURRENT_AGENTS.getAsInt();
+    }
+
+    public static boolean requireSubregionsMultiAgent() {
+        return REQUIRE_SUBREGIONS_MULTIAGENT.getAsBoolean();
+    }
+
+    public static int maxLocalVoxelsPerAgent() {
+        return MAX_LOCAL_VOXELS_PER_AGENT.getAsInt();
+    }
+
+    public static int maxLoadedWorldBlocks() {
+        return MAX_LOADED_WORLD_BLOCKS.getAsInt();
+    }
+
+    public static int maxPendingSubmitBlocks() {
+        return MAX_PENDING_SUBMIT_BLOCKS.getAsInt();
+    }
+
+    public static int writeBudgetMs() {
+        return WRITE_BUDGET_MS.getAsInt();
     }
 }

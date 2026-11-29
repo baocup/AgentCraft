@@ -141,14 +141,34 @@ public final class MemoryStore {
         writeJson(root.resolve("index.json"), Json.PRETTY.toJson(index));
     }
 
+    /**
+     * 归档完整方块图。先写临时文件 + fsync，再原子改名：
+     * 崩溃在写一半时不会留下损坏的归档，否则「从归档恢复」这条路本身就不可靠。
+     */
     public void savePlacements(String taskId, int version, List<Placement> placements) {
         Path file = blocksDir.resolve(taskId + "-v" + version + ".json.gz");
-        try (Writer writer = new OutputStreamWriter(
-                new GZIPOutputStream(Files.newOutputStream(file)), StandardCharsets.UTF_8)) {
-            Json.GSON.toJson(placements, writer);
+        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+        try {
+            Files.createDirectories(file.getParent());
+            try (var out = new java.io.FileOutputStream(tmp.toFile());
+                 Writer writer = new OutputStreamWriter(new GZIPOutputStream(out), StandardCharsets.UTF_8)) {
+                Json.GSON.toJson(placements, writer);
+                writer.flush();
+                out.getFD().sync();
+            }
+            try {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             BuilderMod.LOGGER.warn("[建造] 保存方块图失败：{}", e.getMessage());
         }
+    }
+
+    /** 提交事务日志目录：config/agentcraft/memory/journal/ */
+    public Path journalDir() {
+        return root.resolve("journal");
     }
 
     public List<Placement> loadPlacements(String taskId, int version) {

@@ -2,6 +2,7 @@ package baocup.builder.agent;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -452,12 +453,40 @@ public final class ToolExecutor {
     // ------------------------------------------------------------------
 
     private void capture(JsonObject args, Outcome outcome) {
+        capture(args, outcome, null, null, 0);
+    }
+
+    /** mode=world：宿主在主线程采样真实地形后注入，渲染「建筑 + 真实地形」。 */
+    public Outcome captureWithTerrain(JsonObject args, List<Placement> terrain,
+                                      Bounds terrainBounds, int unloadedColumns) {
+        Outcome outcome = new Outcome();
+        capture(args, outcome, terrain, terrainBounds, unloadedColumns);
+        return outcome;
+    }
+
+    private void capture(JsonObject args, Outcome outcome, List<Placement> terrain,
+                         Bounds terrainBounds, int unloadedColumns) {
+        boolean terrainRendered = terrain != null && !terrain.isEmpty();
+        // 渲染用「地形 + 会话」合并表：会话方块覆盖地形（建筑盖在地形上）。
+        Map<Long, Placement> merged = new LinkedHashMap<>();
+        if (terrainRendered) {
+            for (Placement p : terrain) {
+                merged.put(VoxelWorld.key(p.x, p.y, p.z), p);
+            }
+        }
+        for (Placement p : world.placements()) {
+            merged.put(VoxelWorld.key(p.x, p.y, p.z), p);
+        }
+        List<Placement> renderPlacements = terrainRendered
+                ? new ArrayList<>(merged.values()) : world.placements();
         String view = Json.str(args, "view", "around");
         String reason = Json.str(args, "reason", "");
         boolean orthoSet = args.has("orthographic");
         boolean ortho = orthoSet && args.get("orthographic").getAsBoolean();
         double orthoWidth = Math.max(0, Json.dbl(args, "orthoWidth", 0));
-        boolean groundGrid = !args.has("groundGrid") || args.get("groundGrid").getAsBoolean();
+        // mode=world 已有真实地形，默认不再画占位棋盘格（除非显式要求）。
+        boolean groundGrid = args.has("groundGrid")
+                ? args.get("groundGrid").getAsBoolean() : !terrainRendered;
         int maxCameras = Math.max(1, Math.min(
                 Json.integer(args, "maxCameras", BuilderConfig.visionMaxImages()),
                 BuilderConfig.visionMaxImages()));
@@ -543,13 +572,13 @@ public final class ToolExecutor {
             int px = (int) Math.floor(pose.x);
             int py = (int) Math.floor(pose.y);
             int pz = (int) Math.floor(pose.z);
-            if (world.get(px, py, pz) == null) {
+            if (!merged.containsKey(VoxelWorld.key(px, py, pz))) {
                 usable.add(pose);
                 continue;
             }
             boolean moved = false;
             for (int up = 1; up <= 8; up++) {
-                if (world.get(px, py + up, pz) == null) {
+                if (!merged.containsKey(VoxelWorld.key(px, py + up, pz))) {
                     pose.y = py + up + 0.5;
                     usable.add(pose);
                     relocatedCameras++;
@@ -572,9 +601,9 @@ public final class ToolExecutor {
             }
         }
         VisualInspection.Batch batch = VisualInspection.capture(taskId, version + 1, bounds,
-                world.placements(), poses, captureDir,
+                renderPlacements, poses, captureDir,
                 BuilderConfig.VISUAL_WIDTH.getAsInt(), BuilderConfig.VISUAL_HEIGHT.getAsInt(),
-                prefix);
+                prefix, terrainRendered, terrainRendered ? terrain.size() : 0, unloadedColumns);
         // 照片一律渲染并落盘；MCP 只回文本与绝对路径，不回传图片字节
         outcome.captures.addAll(batch.lines);
 
@@ -590,8 +619,8 @@ public final class ToolExecutor {
             info.addProperty("pitch", pose.pitch);
             info.addProperty("fov", pose.fov);
             info.addProperty("reason", pose.reason);
-            boolean insideSolid = world.get((int) Math.floor(pose.x), (int) Math.floor(pose.y),
-                    (int) Math.floor(pose.z)) != null;
+            boolean insideSolid = merged.containsKey(VoxelWorld.key((int) Math.floor(pose.x),
+                    (int) Math.floor(pose.y), (int) Math.floor(pose.z)));
             info.addProperty("insideSolid", insideSolid);
             if (insideSolid) {
                 insideSolidCount++;
@@ -616,9 +645,21 @@ public final class ToolExecutor {
         }
         String attach = "照片已落盘到本机（路径见 photoPaths / localReport），MCP 只回文本、不回传图片字节；"
                 + "环境能读本地文件时可直接打开 PNG 核对，否则用 read_state 核对建筑状态";
-        result.addProperty("note", attach
-                + "；照片只含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，"
-                + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，不要据此判断周边环境");
+        result.addProperty("mode", terrainRendered ? "world" : "session");
+        result.addProperty("terrainRendered", terrainRendered);
+        if (terrainRendered) {
+            result.addProperty("terrainBlocks", terrain.size());
+            result.addProperty("unloadedColumns", unloadedColumns);
+            result.addProperty("note", attach
+                    + "；已合并真实地形（" + terrain.size() + " 格地表）作为环境，可据此判断建筑与周边关系；"
+                    + "植被以方块近似、实体 / 光照未渲染"
+                    + (unloadedColumns > 0 ? "；有 " + unloadedColumns + " 列区块未加载，边缘可能露出占位基准面" : ""));
+        } else {
+            result.addProperty("note", attach
+                    + "；照片只含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，"
+                    + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，不要据此判断周边环境；"
+                    + "要看真实环境用 capture(mode=world)");
+        }
         result.addProperty("localReport", batch.localReport);
         result.addProperty("totalBlocks", world.realSize());
         // 照片落盘位置：MCP 不回传图片字节，必须给可直接读取的绝对路径
