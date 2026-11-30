@@ -1236,6 +1236,21 @@ public final class AgentManager {
             log(taskId, "提交", "WARN", "提交区域不存在：" + requestedRegion);
             return;
         }
+        // 后端强制分区（与客户端 multiAgentRootBlocked 互为兜底）：≥2 个 ACTIVE 认领即多 Agent 并行，
+        // 禁止直接往根区提交——必须先 claim_bounds/create_region 把子区规划落到服务端区域树并聚焦，
+        // 玩家手杖才能看到子区。绕过客户端守卫的「私下分区」提交在这里被拒。
+        if (BuilderConfig.requireSubregionsMultiAgent()
+                && !Json.bool(root, "force", false)
+                && BuildRegion.ROOT_ID.equals(region.id)
+                && claims.active().size() >= 2) {
+            log(taskId, "提交", "WARN", "多 Agent 并行禁止直接在根区建模，已拒绝提交；"
+                    + "请先 claim_bounds 认领子区（自动建一级子区）或 create_region 划子区并聚焦");
+            notifyCommitRejected(sp, taskId, "partition_required", 0, 0, 0,
+                    "多 Agent 并行必须先划分子区域：先 claim_bounds 认领子区（自动建一级子区并聚焦），"
+                            + "或 create_region 在总根区下划子区并 focus_region 聚焦，再 submit_build。"
+                            + "子区规划必须提交到服务端区域树，玩家才能看到；不能只在本地脚本里私下分区。");
+            return;
+        }
         // 多 Agent 空间隔离：排队中的认领还没拿到空间，不能写；
         // 同时兜住任何任务（含手杖任务）写进别人 ACTIVE 认领的情况。
         BuildClaim ownClaim = claims.byTask(taskId);
@@ -1423,6 +1438,11 @@ public final class AgentManager {
     /** 服务端拒收提交时主动通知客户端，避免「客户端以为提交了、服务端其实丢了」。 */
     private void notifyCommitRejected(ServerPlayer sp, String taskId, String reason,
                                       int pending, int capacity, int retry) {
+        notifyCommitRejected(sp, taskId, reason, pending, capacity, retry, "");
+    }
+
+    private void notifyCommitRejected(ServerPlayer sp, String taskId, String reason,
+                                      int pending, int capacity, int retry, String hint) {
         JsonObject o = new JsonObject();
         o.addProperty("query", "commit_rejected");
         o.addProperty("taskId", taskId);
@@ -1430,6 +1450,9 @@ public final class AgentManager {
         o.addProperty("pendingBlocks", pending);
         o.addProperty("capacity", capacity);
         o.addProperty("retryAfterMs", retry);
+        if (hint != null && !hint.isBlank()) {
+            o.addProperty("hint", hint);
+        }
         sendQueryResult(sp, taskId, o);
     }
 

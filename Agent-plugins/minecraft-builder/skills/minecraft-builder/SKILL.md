@@ -44,7 +44,7 @@ url = "http://127.0.0.1:8765/mcp"
 - **细分区（最多嵌套 2 层）**：总根区下可建一级子区（L1），一级子区下可再建二级子区（L2），**二级子区不能再建子区**（`create_region` 会拒绝）。每个区域有 `id / name / description / parentId / status / progress / bounds`。`claim_bounds` 会自动在总根区下建好一级子区并聚焦；用 `create_region` 在其下再划二级子区、`delete_region` 删除（含后代）、`update_region` 改边界/状态（根区除外）、`focus_region` 聚焦。**建模与恢复只加载当前聚焦区域**，不会把整个根工程灌进客户端。
 - **区域与地形完全由你自主管理**：`create_region / delete_region / update_region / focus_region` 与 `survey_terrain / read_world` 都不需要玩家操作 GUI，建造过程中随时可调。地形工具传 `regionId` 可检测**任意已存在区域**的真实地形，不必先聚焦它；只有 `place_blocks / draw_shape / submit_build` 这类建模动作才受当前聚焦区约束。
 - **禁建区**：独立于建造区，可超出根区。用 `create_forbidden` 创建，`delete_forbidden` 删除。建模时过滤，服务端实际放置时再次强制拦截。
-- 玩家手持手杖时会看到实时线框与半透明面：根区蓝色、聚焦细分区黄色、禁建区红色。物品 UI 可管理所有区域/禁建区并一键传送。
+- 玩家手持手杖时会看到实时线框：根区蓝色、一级子区（L1）橙黄、二级子区（L2）黄白、禁建区红色。根区与非聚焦子区**只画线框**，仅当前聚焦区/禁建区/待选区画淡半透明面（避免多盒重叠面混出斜切伪影）。物品 UI 可管理所有区域/禁建区并一键传送。**子区只有提交到服务端区域树（`claim_bounds`/`create_region`）玩家才看得到**——只在本地脚本里私下分区不会显示。
 - **玩家 GUI 选点是「武装式」**：手持默认 `NONE`（左键只挥手、不落点）。在概览点「选根区/选子区/选禁建区」，或在区域行点「子区」（以该行为父级，可嵌套）武装后，左键两点；第二点落下**无论成败都自动回到 `NONE` 并清除待选点**。删除区域也会清除手持待选点，避免旧坐标污染下次选区。这些是玩家侧操作；**总根区由玩家这样选定**，你（Agent）继承后用 `claim_bounds / create_region` 在总根区下划一级/二级子区施工，不能改根区。
 
 ## 铁律
@@ -186,14 +186,14 @@ url = "http://127.0.0.1:8765/mcp"
 - **接力**（同一空间先后施工）：A 认领并建完地基 → `submit_build` 等 `done` → `release_claim`；B 早已 `wait=true` 排在同一 bounds 上，自动晋升 ACTIVE → `resume` 载入 A 的成果 → 接着建墙体。
 - **分区并行**（大规模工程首选）：把建筑拆成**互不重叠**的子区，各 Agent 同时认领各自子区并行施工。
 
-**铁律：多 Agent（≥2 个注册 Agent）并行时必须划分子区域，禁止直接在根区建模。** 实测教训：不强制分区时，所有 Agent 都会图省事直接在根区堆方块、只靠自己写的脚本约束坐标，结果区域树空空如也、邻区接缝无人负责、错位与断开无法定位。因此代码层面已强制：聚焦在根区时 `place_blocks / draw_shape / build_component / replay_intents` 直接拒绝（`force=true` 可临时绕过，不推荐；单 Agent / 魔杖路径不受限）。
+**铁律：多 Agent（≥2 个注册 Agent）并行时必须划分子区域，禁止直接在根区建模；规划子区必须提交到服务端。** 实测教训：不强制分区时，所有 Agent 都会图省事直接在根区堆方块、只靠自己写的脚本约束坐标，甚至「私下」在本地规划子区却不提交，结果区域树空空如也、玩家看不到子区、邻区接缝无人负责、错位与断开无法定位。因此**前后端双重强制**：①客户端聚焦在根区时 `place_blocks / draw_shape / build_component / replay_intents` 直接拒绝；②**服务端兜底**——只要存在 ≥2 个 ACTIVE 认领，往根区 `submit_build` 也会被拒（`partition_required`），绕过客户端守卫也写不进去。**优先用 `claim_bounds` 认领子区**（自动在总根区下建一级子区并聚焦、玩家可见），需要更细再 `create_region` 建二级子区；任何分区规划都必须落到服务端区域树，不能只留在本地脚本/脑子里。（`force=true` 可临时绕过，不推荐；单 Agent / 魔杖路径不受限。）
 
 **主 Agent 分区与验收工作流（多 Agent 必做）**
 
 设一个**主 Agent**（总协调），其余为**子 Agent**（施工）。主 Agent 负责分区、派单、验收，子 Agent 只在分到的子区里建模。
 
 0. **玩家选定总根区**：玩家手持手杖左键两点（或 GUI 输入坐标）选定整个工程的总根区。根区玩家专属、对 Agent 只读；所有 Agent 都继承这同一个总根区。
-1. **主 Agent 规划分区**：`agent_register`（主，继承玩家总根区）→ `claim_bounds` 认领整个工程范围（在总根区下建一级子区）→ `survey_terrain(root=true)` 读懂地形 → 按结构缝规划互不重叠的子区（翼楼 / 楼层 / 塔段 / 地基各自独立子区），写清各子区 `bounds / 标高基准 / 共用 palette`。**子区边界要在结构缝上对齐**（共享墙 / 楼板标高一致），避免把一根连续墙切成两半还各建各的。可在自己任务里 `create_region(parentId="root", focus=false)` 登记分区作规划参考。
+1. **主 Agent 规划分区**：`agent_register`（主，继承玩家总根区）→ `claim_bounds` 认领整个工程范围（在总根区下建一级子区）→ `survey_terrain(root=true)` 读懂地形 → 按结构缝规划互不重叠的子区（翼楼 / 楼层 / 塔段 / 地基各自独立子区），写清各子区 `bounds / 标高基准 / 共用 palette`。**子区边界要在结构缝上对齐**（共享墙 / 楼板标高一致），避免把一根连续墙切成两半还各建各的。**规划必须提交**：每个划出的子区都要用 `create_region(parentId="root", focus=false)` 登记到服务端区域树（玩家手杖立刻可见），不能只在本地脚本里私下分区——未提交的分区玩家看不到、服务端也不认。子 Agent 施工时**优先 `claim_bounds` 认领对应子区**（自动建一级子区并聚焦），而非裸建在 root。
 2. **主 Agent 让出空间**：规划完成后主 Agent **`release_claim` 释放整个工程范围的认领**。认领是空间独占且 ACTIVE 互不相交的——主 Agent 若一直占着整个范围，子 Agent 认领子区会因重叠被拒。释放后主 Agent 保留 `agentId` 用于后续验收（`review_build` 读全局 ACTIVE 认领，不需要主 Agent 自己持有认领）。
 3. **子 Agent 认领并分区施工**：把每个子区分给一个子 Agent。子 Agent `agent_register`（继承玩家总根区）→ `claim_bounds` 认领**自己那个互不重叠的子区**（不是整个工程范围）——**自动在总根区下建一级子区并聚焦**（回执 `regionId`）→ `survey_terrain` → `build_component / draw_shape / place_blocks` 建模（需要更细就 `create_region` 在认领区内建二级子区，最多 2 层）→ `validate_build` → `submit_build` 等 `done` → `update_region` 标 `DONE/100`。**子 Agent 聚焦的必须是认领的子区，不能是 root；施工期间保持认领 ACTIVE**（每 30~60 秒 `agent_heartbeat` 续租），**不要提前 `release_claim`**——验收要靠这些 ACTIVE 认领定位各区。
 4. **主 Agent 验收（全部子区提交后必跑）**：

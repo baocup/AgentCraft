@@ -1229,7 +1229,14 @@ public final class ClientBuildHost {
             session.lastSubmitted.clear();
             session.blocksAtLastSubmit = -1;
         }
-        logLine(taskId, "服务端拒收提交：" + Json.str(json, "reason", "")
+        String reason = Json.str(json, "reason", "");
+        if ("partition_required".equals(reason)) {
+            String hint = Json.str(json, "hint", "");
+            logLine(taskId, "服务端拒收提交（多 Agent 必须先划子区）："
+                    + (hint.isBlank() ? "请先 claim_bounds/create_region 划子区并聚焦再提交" : hint));
+            return;
+        }
+        logLine(taskId, "服务端拒收提交：" + reason
                 + "（待写 " + Json.integer(json, "pendingBlocks", 0)
                 + "/上限 " + Json.integer(json, "capacity", 0)
                 + "）；下次 submit_build 将全量重发（幂等），请 "

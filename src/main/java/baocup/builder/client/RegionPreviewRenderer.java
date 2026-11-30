@@ -22,7 +22,10 @@ import org.joml.Matrix4f;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 世界内选区预览：根区蓝色、禁建区红色、Agent 细分区黄色。 */
+/**
+ * 世界内选区预览：根区蓝色、一级子区橙黄、二级子区黄白、禁建区红色。
+ * 根区与非聚焦子区只画线框，仅聚焦区/禁建区/待选区画半透明面，避免多盒重叠面混合出斜切伪影。
+ */
 public final class RegionPreviewRenderer {
     private static final Map<String, ClientState> STATES = new ConcurrentHashMap<>();
 
@@ -71,17 +74,36 @@ public final class RegionPreviewRenderer {
 
         java.util.List<Box> boxes = new java.util.ArrayList<>();
         if (state.hasBounds) {
-            boxes.add(new Box(state.rootBounds(), 0.18f, 0.52f, 1.0f));
+            // 根区只画线框：巨大根区的半透明面会铺满视野，并与子区面叠加出斜切伪影
+            boxes.add(new Box(state.rootBounds(), 0.18f, 0.52f, 1.0f, false));
+        }
+        java.util.Map<String, ClientState.RegionItem> byId = new java.util.HashMap<>();
+        for (ClientState.RegionItem region : state.safeRegions()) {
+            byId.put(region.id, region);
         }
         for (ClientState.RegionItem region : state.safeRegions()) {
-            if (!"root".equals(region.id) && region.bounds() != null) {
-                boolean active = region.id.equals(state.activeRegionId);
-                boxes.add(new Box(region.bounds(), 1.0f, active ? 0.92f : 0.72f, 0.12f));
+            if ("root".equals(region.id) || region.bounds() == null) {
+                continue;
             }
+            boolean active = region.id.equals(state.activeRegionId);
+            int depth = depthOf(region, byId);
+            float g;
+            float b;
+            if (depth >= 2) {
+                // 二级子区（L2）：黄白色，与一级子区的橙黄明显区分
+                g = 1.0f;
+                b = active ? 0.92f : 0.72f;
+            } else {
+                // 一级子区（L1）：橙黄
+                g = active ? 0.80f : 0.62f;
+                b = 0.10f;
+            }
+            // 仅当前聚焦区画半透明面；其余只画线框，避免多盒重叠面混合出斜切伪影
+            boxes.add(new Box(region.bounds(), 1.0f, g, b, active));
         }
         for (ClientState.ForbiddenItem zone : state.safeForbiddenZones()) {
             if (zone.bounds() != null) {
-                boxes.add(new Box(zone.bounds(), 1.0f, 0.16f, 0.12f));
+                boxes.add(new Box(zone.bounds(), 1.0f, 0.16f, 0.12f, true));
             }
         }
         SelectionInput.PendingSelection pending = SelectionInput.pending(item.taskId);
@@ -90,7 +112,7 @@ public final class RegionPreviewRenderer {
             if (target != null) {
                 boolean forbidden = pending.selectionMode == ItemData.SelectionMode.FORBIDDEN_ZONE;
                 boxes.add(new Box(Bounds.of(pending.p1, target),
-                        forbidden ? 1.0f : 0.18f, forbidden ? 0.16f : 0.52f, forbidden ? 0.12f : 1.0f));
+                        forbidden ? 1.0f : 0.18f, forbidden ? 0.16f : 0.52f, forbidden ? 0.12f : 1.0f, true));
             }
         }
 
@@ -105,7 +127,9 @@ public final class RegionPreviewRenderer {
 
         VertexConsumer faces = buffers.getBuffer(RenderType.debugFilledBox());
         for (Box box : boxes) {
-            drawFaces(faces, matrix, box);
+            if (box.fill()) {
+                drawFaces(faces, matrix, box);
+            }
         }
         buffers.endBatch(RenderType.debugFilledBox());
 
@@ -113,7 +137,28 @@ public final class RegionPreviewRenderer {
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
-    private record Box(Bounds bounds, float r, float g, float b) {
+    /** fill=true 才画半透明面（仅聚焦区/禁建区/待选区），其余只画线框以避免重叠面伪影。 */
+    private record Box(Bounds bounds, float r, float g, float b, boolean fill) {
+    }
+
+    /** 沿 parentId 链推算嵌套深度：root=0、一级子区=1、二级子区=2（含环保护）。 */
+    private static int depthOf(ClientState.RegionItem region,
+                               java.util.Map<String, ClientState.RegionItem> byId) {
+        int depth = 0;
+        String parent = region.parentId;
+        int guard = 0;
+        while (parent != null && !parent.isBlank() && !"root".equals(parent) && guard++ < 8) {
+            ClientState.RegionItem pr = byId.get(parent);
+            depth++;
+            if (pr == null) {
+                break;
+            }
+            parent = pr.parentId;
+        }
+        if ("root".equals(parent)) {
+            depth++;
+        }
+        return depth;
     }
 
     private static void drawLines(PoseStack poses, VertexConsumer lines, Box box) {
@@ -159,9 +204,9 @@ public final class RegionPreviewRenderer {
                                 float ax, float ay, float az, float bx, float by, float bz,
                                 float cx, float cy, float cz, float dx, float dy, float dz,
                                 float r, float g, float b) {
-        out.addVertex(matrix, ax, ay, az).setColor(r, g, b, 0.105f);
-        out.addVertex(matrix, bx, by, bz).setColor(r, g, b, 0.105f);
-        out.addVertex(matrix, cx, cy, cz).setColor(r, g, b, 0.105f);
-        out.addVertex(matrix, dx, dy, dz).setColor(r, g, b, 0.105f);
+        out.addVertex(matrix, ax, ay, az).setColor(r, g, b, 0.08f);
+        out.addVertex(matrix, bx, by, bz).setColor(r, g, b, 0.08f);
+        out.addVertex(matrix, cx, cy, cz).setColor(r, g, b, 0.08f);
+        out.addVertex(matrix, dx, dy, dz).setColor(r, g, b, 0.08f);
     }
 }
