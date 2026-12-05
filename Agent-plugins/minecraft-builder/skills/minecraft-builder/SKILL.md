@@ -40,7 +40,7 @@ url = "http://127.0.0.1:8765/mcp"
 
 ## 核心模型：根区、细分区、禁建区
 
-- **根建造区（总根区，玩家专属）**：玩家手持手杖**默认不选点**（左键只挥手）；需先在 GUI 点「选根区/选子区/选禁建区」武装，再左键两点，第二点落下后**自动退出选点**。也可 GUI 输入坐标设定。**没有体积上限**，可以覆盖超大工程。**根区只能由玩家设定与修改**：Agent 注册新任务时继承玩家手杖当前选定的总根区（对 Agent 只读），不能改根区的边界/名称/状态；Agent 用 `claim_bounds` 在总根区下认领一级子区施工。玩家须先选好总根区，Agent 再 `agent_register` 继承。
+- **根建造区（总根区，玩家专属）**：玩家手持手杖**默认不选点**（左键只挥手）；需先在 GUI 点「选根区/选子区/选禁建区」武装，再左键两点，第二点落下后**自动退出选点**。也可 GUI 输入坐标设定。**没有体积上限**，可以覆盖超大工程。**根区只能由玩家设定与修改**：Agent 注册新任务时继承玩家手杖当前选定的总根区（对 Agent 只读），不能改根区的边界/名称/状态；多 Agent 用 `claim_bounds` 在根区下认领一级子区。单 Agent 手杖链路可直接在根区施工，无需注册或认领。
 - **细分区（最多嵌套 2 层）**：总根区下可建一级子区（L1），一级子区下可再建二级子区（L2），**二级子区不能再建子区**（`create_region` 会拒绝）。每个区域有 `id / name / description / parentId / status / progress / bounds`。`claim_bounds` 会自动在总根区下建好一级子区并聚焦；用 `create_region` 在其下再划二级子区、`delete_region` 删除（含后代）、`update_region` 改边界/状态（根区除外）、`focus_region` 聚焦。**建模与恢复只加载当前聚焦区域**，不会把整个根工程灌进客户端。
 - **区域与地形完全由你自主管理**：`create_region / delete_region / update_region / focus_region` 与 `survey_terrain / read_world` 都不需要玩家操作 GUI，建造过程中随时可调。地形工具传 `regionId` 可检测**任意已存在区域**的真实地形，不必先聚焦它；只有 `place_blocks / draw_shape / submit_build` 这类建模动作才受当前聚焦区约束。
 - **禁建区**：独立于建造区，可超出根区。用 `create_forbidden` 创建，`delete_forbidden` 删除。建模时过滤，服务端实际放置时再次强制拦截。
@@ -49,54 +49,29 @@ url = "http://127.0.0.1:8765/mcp"
 
 ## 铁律
 
-1. **用 `agentId` 指明你是谁，不要传 `taskId`。** 多 Agent 并行时，先 `agent_register` 取得 `agentId`，此后**每个工具调用都带上它**；每个 Agent 独占一个任务，各有独立的局部世界、区域树、聚焦区与提交队列。不带 `agentId` 则回退到单人旧链路：作用于玩家当前手持手杖的任务，玩家放下手杖就会报错。
+1. **按协作方式选择入口。** 单 Agent 建造可让玩家手持手杖并省略 `agentId`，直接使用当前任务，无需 `agent_register / claim_bounds`；放下手杖前先完成提交。需要任务隔离或多 Agent 并行时，先 `agent_register`，此后每个工具调用都带返回的 `agentId`，不要传 `taskId`。
 2. **坐标是绝对世界整数坐标**，与 `get_context` / `read_state` / `survey_terrain` / `read_world` 返回一致。不要用相对坐标，也不要按“建筑中心”猜。
 3. **先聚焦，再建模；先提交，再切区。** 超大工程必须拆成细分区；每次只在一个区域里建模、校验、提交。跨区混写会被服务端拒绝。**切换聚焦会卸载旧区的本地会话**，未提交的建模会丢失，所以有未提交增量时 `focus_region / create_region(focus=true) / delete_region` 会被拒绝——必须先 `submit_build`。
 4. **本地世界只装当前区域的方块。** 客户端不会自动把世界里已有建筑读进来；需要已有成果时先 `resume`（按区域分页恢复）。`resume` 优先读 `submit_build` 归档的方块图，无归档时回退扫描真实世界。
 5. **建模只在客户端，`submit_build` 才是放进世界。** 每轮工具回执带 `localOnly:true`。提交只发增量变化，本地会话保留，可继续加建。
-6. **地形不要猜，先勘测再规划。** `get_context` 的 `groundY / groundSamples` 只是几个采样点，不足以规划。动工前必须 `survey_terrain` 读懂选区原始地形（高度图、坡度、水域/植被/既有建筑、可建台地与挖填土方），据此决定建筑如何与地形结合；需要逐格原始方块时再用 `read_world`。
-7. **提交前必须 `validate_build`。** 发现越界、禁建区、包围盒偏差、对称错误、连通分量异常时先修正，不要直接提交。
-8. **先认领空间，再动工；建完就释放。** 根区由玩家手杖选定、对 Agent 只读；`claim_bounds` 在总根区下认领空间并**自动建一级子区（L1）聚焦**，拿到 ACTIVE 认领后才能建模与提交；空间被占就 `wait=true` 排队，别硬挤。建造期间每 30~60 秒 `agent_heartbeat` 续租，**租约到期认领会被自动回收**。一个区域建完立刻 `release_claim`，把空间让给排队者。
+6. **按需勘测地形。** 平坦地面上的单体建筑可直接建模；需要贴坡、跨水、避让树木/既有建筑，或选区起伏明显时，先 `survey_terrain`。需要逐格原始方块时再用 `read_world`。
+7. **按风险校验。** 大型、多区域、修改已有建筑或多 Agent 工程，在提交前用 `validate_build` 并修正错误；简单单体可先预览或直接提交，不要求为每个小构件单独跑完整校验。
+8. **注册 Agent 先认领；手杖单人链路无需认领。** 注册 Agent 用 `claim_bounds` 在玩家总根区下认领并聚焦一级子区，等状态为 ACTIVE 后再施工；被占时可 `wait=true` 排队。施工期间每 30~60 秒 `agent_heartbeat` 续租，租约会自动回收。单人手杖链路直接使用当前根区。
 9. **多 Agent 必须划分子区域，主 Agent 必须验收。** ≥2 个注册 Agent 并行时**禁止直接在根区（root）建模**：`place_blocks / draw_shape / build_component / replay_intents` 聚焦在根区会被直接拒绝。必须用 `claim_bounds` 在总根区下认领**互不重叠**的一级子区（自动创建并聚焦，按结构缝切分：翼楼 / 楼层 / 塔段各自独立子区），需要更细就在其下 `create_region` 建二级子区（最多 2 层）；根区是玩家选定的工程总范围、对 Agent 只读，由主 Agent 统筹分区。**全部子区建完后主 Agent 必须 `review_build` 验收**邻区衔接 / 错位 / 质量，`pass=true` 才算完工。单 Agent / 魔杖路径不受此限；`force=true` 可临时绕过（不推荐）。开关 `limits.requireSubregionsMultiAgent`（默认 true）。详见「多 Agent 并行建造」。
 
-## 稳定生成方案（必须遵守）
+## 建造流程：按规模选择
 
-目标：避免表达式/Python 辅助生成仍出现的错位、方向、形状错误。
+**简单单体的快捷流程**：`get_context` 确认选区 → 直接选 `build_component`、`draw_shape` 或 `place_blocks` 建模 → 需要看外观时 `capture` → 确认后 `submit_build`。平坦场地、单个构件不必先建区域树或跑完整地形分析；多次小调整可先在本地累积，再提交一个完整可用版本。
 
-1. **规划区域树**
-   - `get_context` 确认根区与当前聚焦区。
-   - `list_regions` 查看已有区域；按工程结构 `create_region` 拆分（例如地基、主体、屋顶、装饰、景观）。
-   - 每个区域写清 `name / description`，边界完整位于父区域内。
-   - 规划变化时随时 `delete_region` 删掉过时子区（连同后代）、`update_region` 调整边界，再重建；不必让玩家进 GUI 操作。
-2. **勘测地形（规划前必做）**
-   - `survey_terrain` 一次调用拿到选区地形模型：`ascii` 俯瞰地形图、`heightmap` 每列地表 Y、`cover` 覆盖码、`elevation` 起伏、`slope` 坡度分布、`water / lava / vegetation / structures` 分布与范围、`sections` 剖面、`platform` 最大近似平整台地（基准面 Y + 范围 + 挖填土方）、`advice` 落地建议。
-   - 默认读当前聚焦区；`root=true` 读根区；`regionId` 读任意已存在区域（无需聚焦）；`region` 传绝对坐标子范围。
-   - 大区域自动按 `step` 降采样；要更细就调小 `step` 或调大 `maxGrid`（上限 96），token 紧张用 `detail=compact`。
-   - **让建筑顺应地形**：起伏大就分层落地 / 台阶式地基 / 嵌岩 / 悬挑，不要整片拉平；`platform` 的挖填土方过大时优先改方案而不是硬整平。水域、树木、既有建筑要么避让要么显式处理，必要时 `create_forbidden` 保护。
-   - `columnsAboveRegion > 0` 说明真实地表高于选区顶部：请玩家抬高总根区顶部（根区玩家专属、Agent 不能改）或先挖方，否则建筑会被地形埋住。
-   - 需要逐格原始方块（地基边界、悬崖边缘）时用 `read_world` 分页复核：单次 `scanBudget` 只是扫描预算不是总量上限，`hasMore=true` 时把 `nextCursor` 原样带入下一次调用直到完成。
-   - 动工前、每次切区后、以及怀疑地形与假设不符时，都可以随时重新勘测。
-3. **局部建模**
-   - `focus_region` 切到目标区域；必要时 `resume` 恢复该区域已提交成果。
-   - 优先用 `draw_shape` 的 `vars / clone / mirror / shell` 表达可复用几何，减少手抄坐标。
-   - 大形体分多次调用；单次写入/求值上限仍由配置控制，超出会计入 `rejected`。
-   - 方向性方块（楼梯、原木、活塞等）必须显式写方块状态；不要只写方块 id 后猜朝向。
-4. **确定性校验**
-   - `validate_build` 传 `expectedBounds`、`symmetry`（NONE/X/Z/BOTH）、必要时 `maxComponents`。
-   - 检查回执的 `errors / warnings / violationSamples / symmetryErrors / components`。
-   - 有错误先 `remove_blocks / place_blocks / draw_shape` 修正，再重新校验。
-5. **局部预览**
-   - `capture` 渲染当前区域 PNG；回执给 `captureDir / photoPaths` 绝对路径。
-   - 能读本地文件就打开 PNG 自检；不能读就用 `read_state` 核对体素。
-   - 物品 UI 的“预览当前区域”也走同一局部渲染链路，不加载整个根工程。
-   - `submit_build` 完成即归档完整方块图；UI 预览与 `resume` 在该区域无归档时回退扫描真实世界，因此**已经造好的区域**也能预览/恢复。
-6. **分段提交与进度**
-   - 校验通过后立刻 `submit_build`，不要攒到最后。
-   - `get_build_status` 确认 `done / written / pendingWrites`。
-   - `update_region` 更新 `status / progress`。
-   - **建完一区再切下一区**，顺序不能颠倒：`submit_build` → `get_build_status` 等到 `done=true` → `update_region` 标 `DONE/100` → `focus_region` 切下一区（或 `root=true` 先退出聚焦）。详见「区域推进」。
-7. **断点续建**
-   - 客户端重启后本地体素与 Agent 身份都丢失。单人链路重新手持手杖；多 Agent 重新 `agent_register`（可传原 `taskId` 复用任务）并 `claim_bounds` 重新认领。然后 `focus_region` 到目标区域，`resume` 分页恢复，继续加建。
+**大型、地形敏感或多人协作时再启用完整流程**：
+
+1. **规划区域**：用 `list_regions / create_region` 按独立建筑、楼层或景观分区；切换聚焦会卸载本地会话，先提交未提交改动。注册 Agent 需先 `claim_bounds`；≥2 个注册 Agent 必须互不重叠分区。
+2. **需要时勘测**：`survey_terrain` 可返回地形图、高度、坡度、水域、植被、既有结构和可建台地。大区域可用 `detail=compact`；需要逐格核对时再分页调用 `read_world`。
+3. **选择建模工具**：常见墙、屋顶、楼梯、房间等先用 `build_component`；自由曲面、重复纹样和程序化造型用 `draw_shape` 的 `where / vars / clone / mirror / shell`；精细局部用 `place_blocks`。`draw_shape` 的快捷形状见工具说明；不在快捷表中的新造型直接写 `where`。
+4. **迭代检查**：大型或多人建造用 `validate_build`；按需 `capture` 检查比例、遮挡和材质。回执里的错误先修，警告按设计意图判断。
+5. **提交与续建**：完成一个可独立使用的部分后 `submit_build`；需要切区时等 `get_build_status` 返回 `done=true` 再切。重启后用 `resume` 恢复已提交成果。
+
+地形信息：`survey_terrain` 默认读取聚焦区；`root=true` 读取根区，`regionId` 可指定已有区域。大区域会按 `step` 降采样；需要更细时调小 `step` 或调大 `maxGrid`（上限 96）。`columnsAboveRegion > 0` 表示地表高于选区顶部，需调整根区高度或先处理地形。
 
 ## 工具
 

@@ -290,7 +290,8 @@ public final class ClientBuildHost {
                 "注册一个 Agent，取得 agentId 与专属 taskId。多个 Agent 可并行建造，数量不设上限："
                         + "每个 Agent 独占一个任务，因此各有独立的局部世界、区域树、聚焦区与提交队列，互不踩踏。"
                         + "留空 taskId 新建专属任务，并继承玩家手杖当前选定的总根区（对 agent 只读）——"
-                        + "玩家须先手持手杖左键两点选好总根区；随后 claim_bounds 在总根区下认领一级子区才能建模。"
+                        + "玩家须先手持手杖左键两点选好总根区；注册任务建模前要 claim_bounds。"
+                        + "单 Agent 简单建造无需注册：手持手杖并省略 agentId 即可直接使用当前任务。"
                         + "传 taskId 可独占复用手杖已建立的任务，已被别的 Agent 占用则拒绝。"
                         + "注册后每个工具调用都带上 agentId；不带 agentId 则回退到玩家手持手杖的单人链路。",
                 """
@@ -549,7 +550,7 @@ public final class ClientBuildHost {
                         + "通用参数：block（主材）、palette（{wall,roof,floor,trim,...} 配色）、"
                         + "footprint=[x1,z1,x2,z2] 或 center=[x,z]+radius 或 path=[[x,z],...] 或 from/to 定位。"
                         + "wall：path(≥2 点)/h/thick/parapet/walkway/maxStep/base=terrain|level/level/closed/gates/gateWidth/gateHeight；"
-                        + "roof：footprint 或 path、style=gable|hip|flat|dome、pitch、overhang、ridge；"
+                        + "roof：footprint、style=gable|hip|flat|cone|dome、pitch、overhang、wallTop、gableClosed；"
                         + "stair：from/to、width、step；terrace：footprint、levels；tower：center、radius、h、crenel；"
                         + "arch：from/to、span、rise；room：footprint、h、door/window；floor：footprint、block。"
                         + "每次调用记入参数化意图日志（落盘），崩溃后可 replay_intents 幂等重建。"
@@ -568,7 +569,9 @@ public final class ClientBuildHost {
                           "from":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
                           "to":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
                           "h":{"type":"integer"},"thick":{"type":"integer"},"height":{"type":"integer"},
-                          "style":{"type":"string"},"pitch":{"type":"number"},"overhang":{"type":"integer"},
+                          "style":{"type":"string","enum":["gable","hip","flat","cone","dome"],"description":"屋顶样式，默认 gable"},
+                          "pitch":{"type":"number"},"overhang":{"type":"integer","minimum":0},"wallTop":{"type":"integer"},
+                          "gableClosed":{"type":"boolean","description":"style=gable 时是否补齐两端山墙，默认 true"},
                           "closed":{"type":"boolean"},"parapet":{"type":"boolean"},"walkway":{"type":"boolean"},
                           "base":{"type":"string","enum":["terrain","level"]},"level":{"type":"integer"},
                           "maxStep":{"type":"integer"},"gates":{"type":"array"},

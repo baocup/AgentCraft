@@ -29,7 +29,8 @@ public final class ShapeLanguage {
         }
     }
 
-    public record Compiled(List<int[]> cells, int[] actualRegion, String note, long evaluated) {
+    public record Compiled(List<int[]> cells, int[] actualRegion, String note,
+                           long evaluated, long candidateVolume) {
     }
 
     private static final int MAX_EXPRESSION_LENGTH = 4096;
@@ -82,7 +83,8 @@ public final class ShapeLanguage {
     }
 
     /** clone 阵列 / mirror 镜像：把一套几何复制到多个位置，不必手改四遍参数。 */
-    private static TransformResult applyTransforms(List<int[]> cells, JsonObject spec)
+    private static TransformResult applyTransforms(List<int[]> cells, JsonObject spec,
+                                                   int[] region, Bounds selection, int maxCells)
             throws ShapeException {
         JsonObject mirror = spec.has("mirror") && spec.get("mirror").isJsonObject()
                 ? spec.getAsJsonObject("mirror") : null;
@@ -91,52 +93,102 @@ public final class ShapeLanguage {
         if (mirror == null && clone == null) {
             return new TransformResult(cells, "");
         }
-        List<int[]> out = new ArrayList<>(cells);
+
+        int mirrorComponent = -1;
+        double mirrorAt = 0.0;
         StringBuilder note = new StringBuilder();
         if (mirror != null) {
             String axis = text(mirror, "axis", "x").trim().toLowerCase(java.util.Locale.ROOT);
-            double at = mirror.has("at") ? mirror.get("at").getAsDouble() : 0.0;
-            int component = switch (axis) {
+            mirrorComponent = switch (axis) {
                 case "x" -> 0;
                 case "y" -> 1;
                 case "z" -> 2;
                 default -> throw new ShapeException("mirror.axis 只能是 x / y / z，收到：" + axis);
             };
-            for (int[] c : cells) {
-                int[] copied = c.clone();
-                copied[component] = (int) Math.round(2.0 * at - c[component]);
-                out.add(copied);
+            mirrorAt = mirror.has("at")
+                    ? mirror.get("at").getAsDouble()
+                    : (region[mirrorComponent] + (double) region[mirrorComponent + 3]) / 2.0;
+            if (!Double.isFinite(mirrorAt)) {
+                throw new ShapeException("mirror.at 必须是有限坐标");
             }
-            note.append("；镜像 ").append(axis).append(" @ ").append(at);
+            note.append("；镜像 ").append(axis).append(" @ ").append(mirrorAt);
         }
+
+        int cloneCount = 1;
+        int dx = 0, dy = 0, dz = 0;
         if (clone != null) {
-            JsonArray offset = clone.getAsJsonArray("offset");
-            if (offset == null || offset.size() != 3) {
-                throw new ShapeException("clone.offset 必须是 [dx,dy,dz] 三个整数");
-            }
-            int dx = offset.get(0).getAsInt();
-            int dy = offset.get(1).getAsInt();
-            int dz = offset.get(2).getAsInt();
-            int count = Math.max(1, Math.min(64,
-                    clone.has("count") ? clone.get("count").getAsInt() : 2));
-            List<int[]> base = new ArrayList<>(out);
-            for (int k = 1; k < count; k++) {
-                for (int[] c : base) {
-                    out.add(new int[]{c[0] + dx * k, c[1] + dy * k, c[2] + dz * k});
+            try {
+                JsonArray offset = clone.getAsJsonArray("offset");
+                if (offset == null || offset.size() != 3) {
+                    throw new ShapeException("clone.offset 必须是 [dx,dy,dz] 三个整数");
                 }
+                dx = offset.get(0).getAsInt();
+                dy = offset.get(1).getAsInt();
+                dz = offset.get(2).getAsInt();
+                cloneCount = clone.has("count") ? clone.get("count").getAsInt() : 2;
+            } catch (ShapeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new ShapeException("clone.offset 和 clone.count 必须是整数");
             }
-            note.append("；阵列 ").append(count).append(" 份，每份偏移 [")
+            if (cloneCount < 1 || cloneCount > 64) {
+                throw new ShapeException("clone.count 必须在 1..64 之间");
+            }
+            note.append("；阵列 ").append(cloneCount).append(" 份，每份偏移 [")
                     .append(dx).append(',').append(dy).append(',').append(dz).append(']');
         }
-        // 副本之间可能重叠，去重后避免同一格被反复写
-        Set<Long> seen = new HashSet<>(out.size() * 2);
-        List<int[]> deduplicated = new ArrayList<>(out.size());
-        for (int[] c : out) {
-            if (seen.add(VoxelWorld.key(c[0], c[1], c[2]))) {
-                deduplicated.add(c);
+
+        // 先按最坏副本数验预算，再分配列表。避免稀疏形状配 64 份 clone 时先占满内存，
+        // 最后才在写入循环里触发较小的 agentMaxBlocksPerCall。
+        long copies = (long) cloneCount * (mirror == null ? 1L : 2L);
+        long maxOutput = Math.max(1, maxCells);
+        if (!cells.isEmpty() && cells.size() > maxOutput / copies) {
+            throw new ShapeException("clone/mirror 展开后的体素数可能超过单次预算 " + maxOutput
+                    + "；请减少 clone.count、拆小形状或分多次建造");
+        }
+
+        List<int[]> base = new ArrayList<>(cells.size() * (mirror == null ? 1 : 2));
+        base.addAll(cells);
+        if (mirror != null) {
+            for (int[] c : cells) {
+                double reflected = 2.0 * mirrorAt - c[mirrorComponent];
+                if (!Double.isFinite(reflected) || reflected < Integer.MIN_VALUE
+                        || reflected > Integer.MAX_VALUE) {
+                    throw new ShapeException("mirror 结果超出整数坐标范围");
+                }
+                int[] copied = c.clone();
+                copied[mirrorComponent] = (int) Math.round(reflected);
+                base.add(copied);
             }
         }
-        return new TransformResult(deduplicated, note.toString());
+
+        int estimated = (int) Math.min(maxOutput, (long) base.size() * cloneCount);
+        Set<Long> seen = new HashSet<>(Math.max(16, estimated * 2));
+        List<int[]> transformed = new ArrayList<>(estimated);
+        for (int k = 0; k < cloneCount; k++) {
+            for (int[] c : base) {
+                long x = c[0] + (long) dx * k;
+                long y = c[1] + (long) dy * k;
+                long z = c[2] + (long) dz * k;
+                if (x < Integer.MIN_VALUE || x > Integer.MAX_VALUE
+                        || y < Integer.MIN_VALUE || y > Integer.MAX_VALUE
+                        || z < Integer.MIN_VALUE || z > Integer.MAX_VALUE) {
+                    throw new ShapeException("clone 结果超出整数坐标范围");
+                }
+                if (selection != null && !selection.contains((int) x, (int) y, (int) z)) {
+                    throw new ShapeException("clone/mirror 结果坐标 [" + x + "," + y + "," + z
+                            + "] 超出当前建造区；请缩小偏移或调整 region");
+                }
+                long key = VoxelWorld.key((int) x, (int) y, (int) z);
+                if (seen.add(key)) {
+                    if (transformed.size() >= maxOutput) {
+                        throw new ShapeException("clone/mirror 展开后超过单次体素预算 " + maxOutput);
+                    }
+                    transformed.add(new int[]{(int) x, (int) y, (int) z});
+                }
+            }
+        }
+        return new TransformResult(transformed, note.toString());
     }
 
     /** 把 draw_shape / remove_blocks 的规格编译成体素列表。 */
@@ -145,22 +197,29 @@ public final class ShapeLanguage {
         int[] region = readRegion(spec, selection);
         String where = text(spec, "where", "");
         String shape = text(spec, "shape", "");
+        boolean customWhere = !where.isBlank();
         String note;
-        if (!where.isBlank()) {
+        if (customWhere) {
             note = "按自定义表达式 where 生成体素";
         } else if (!shape.isBlank()) {
             where = template(shape, spec.has("params") && spec.get("params").isJsonObject()
                     ? spec.getAsJsonObject("params") : new JsonObject());
             note = "快捷形状 " + shape + " 已编译成表达式：" + where;
         } else {
-            where = "1";
-            note = "未指定 where / shape，按整个 region 填充";
+            throw new ShapeException("必须提供 where 数学谓词或有效的 shape；如需填满整个 region，请显式传 where=\"1\"");
         }
         where = expandVars(where, spec);
         Expression expression = Expression.compile(where);
 
-        long volume = (long) (region[3] - region[0] + 1)
-                * (region[4] - region[1] + 1) * (region[5] - region[2] + 1);
+        long sizeX = (long) region[3] - region[0] + 1;
+        long sizeY = (long) region[4] - region[1] + 1;
+        long sizeZ = (long) region[5] - region[2] + 1;
+        long volume;
+        try {
+            volume = Math.multiplyExact(Math.multiplyExact(sizeX, sizeY), sizeZ);
+        } catch (ArithmeticException e) {
+            volume = Long.MAX_VALUE;
+        }
         if (volume > maxCells) {
             // 这是包围盒格数，不是 where 实际命中的格数；给出可直接照做的拆分方案
             int calls = (int) Math.ceil((double) volume / maxCells);
@@ -210,16 +269,20 @@ public final class ShapeLanguage {
                 }
             }
         }
-        boolean shell = spec.has("shell") && spec.get("shell").getAsBoolean();
+        boolean shell = (spec.has("shell") && spec.get("shell").getAsBoolean())
+                || (!customWhere && "shell".equalsIgnoreCase(shape));
         if (shell && !cells.isEmpty()) {
             cells = keepShell(cells);
             note += "；只保留外表面";
         }
-        TransformResult transformed = applyTransforms(cells, spec);
+        TransformResult transformed = applyTransforms(cells, spec, region, selection, maxCells);
         cells = transformed.cells();
         note += transformed.note();
         note += "；实际 region=" + java.util.Arrays.toString(region);
-        return new Compiled(cells, region, note, volume);
+        boolean hasTransforms = (spec.has("mirror") && spec.get("mirror").isJsonObject())
+                || (spec.has("clone") && spec.get("clone").isJsonObject());
+        long candidateVolume = hasTransforms ? occupiedVolume(cells, volume) : volume;
+        return new Compiled(cells, region, note, volume, candidateVolume);
     }
 
     private static List<int[]> keepShell(List<int[]> cells) {
@@ -240,6 +303,31 @@ public final class ShapeLanguage {
             }
         }
         return out;
+    }
+
+    /** 变换后几何的包围盒体积，用于计算不超过 100% 的几何密度。 */
+    private static long occupiedVolume(List<int[]> cells, long fallback) {
+        if (cells.isEmpty()) {
+            return fallback;
+        }
+        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        for (int[] cell : cells) {
+            minX = Math.min(minX, cell[0]);
+            minY = Math.min(minY, cell[1]);
+            minZ = Math.min(minZ, cell[2]);
+            maxX = Math.max(maxX, cell[0]);
+            maxY = Math.max(maxY, cell[1]);
+            maxZ = Math.max(maxZ, cell[2]);
+        }
+        long sizeX = (long) maxX - minX + 1;
+        long sizeY = (long) maxY - minY + 1;
+        long sizeZ = (long) maxZ - minZ + 1;
+        try {
+            return Math.multiplyExact(Math.multiplyExact(sizeX, sizeY), sizeZ);
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
     }
 
     private static int[] readRegion(JsonObject spec, Bounds selection) throws ShapeException {
@@ -285,7 +373,7 @@ public final class ShapeLanguage {
     // 快捷形状：全部翻译成表达式，模型随时可以用 where 表达式覆盖 / 组合
     // ------------------------------------------------------------------
 
-    private static String template(String shape, JsonObject p) {
+    private static String template(String shape, JsonObject p) throws ShapeException {
         String s = shape.toLowerCase(Locale.ROOT).trim();
         String r = num(p, "radius", -1);
         String inner = num(p, "innerRadius", 0.5);
@@ -297,8 +385,15 @@ public final class ShapeLanguage {
         String rad = r.equals("-1") ? "min(rx,rz)" : r;
         String radY = "ry";
         return switch (s) {
-            case "box", "rect", "plane", "prism", "extrude" -> "1";
-            case "hollow_box", "frame", "rounded_box", "cross" ->
+            case "box", "prism" -> "1";
+            case "rect", "plane" -> "y==y0";
+            case "rounded_box" ->
+                    "(max(abs(x-cx)-max(rx-" + th + ",0),0))^2"
+                    + "+(max(abs(y-cy)-max(ry-" + th + ",0),0))^2"
+                    + "+(max(abs(z-cz)-max(rz-" + th + ",0),0))^2"
+                    + "<=min(" + th + ",rx,ry,rz)^2";
+            case "cross" -> "abs(x-cx)<=" + th + " || abs(z-cz)<=" + th;
+            case "hollow_box", "frame" ->
                     "abs(x-cx)>=rx-" + th + " || abs(y-cy)>=ry-" + th
                             + " || abs(z-cz)>=rz-" + th;
             case "sphere" -> "(x-cx)^2+(y-cy)^2+(z-cz)^2<=" + rad + "^2";
@@ -313,11 +408,11 @@ public final class ShapeLanguage {
             case "cone" -> "(x-cx)^2+(z-cz)^2<=((" + rad + ")*(y1-y)/(y1-y0+0.001))^2 && y<=y1";
             case "truncated_cone" -> "(x-cx)^2+(z-cz)^2<=(" + rad
                     + "-(" + rad + "-" + inner + ")*(y-y0)/(y1-y0+0.001))^2";
-            case "pyramid", "tetrahedron" ->
+            case "pyramid" ->
                     "abs(x-cx)/rx+abs(z-cz)/rz<=(y1-y)/(y1-y0+1)+0.02 && y<=y1";
             case "triangle" ->
                     "y>=y0 && y<=y1 && abs(x-cx)<=rx*(y1-y)/(y1-y0+1)+0.02";
-            case "polygon" -> "abs(x-cx)/rx+abs(y-cy)/ry+abs(z-cz)/rz<=1";
+            case "octahedron" -> "abs(x-cx)/rx+abs(y-cy)/ry+abs(z-cz)/rz<=1";
             case "torus" -> "(sqrt((x-cx)^2+(z-cz)^2)-" + rad + ")^2+(y-cy)^2<="
                     + "max(0.5," + inner + ")^2";
             case "arc" -> "abs(sqrt((x-cx)^2+(y-cy)^2)-" + rad + ")<=" + th
@@ -340,17 +435,18 @@ public final class ShapeLanguage {
             case "gable_roof" -> "y<=y1-abs(x-cx)/rx*(y1-y0)";
             case "hip_roof" -> "y<=y1-max(abs(x-cx)/rx,abs(z-cz)/rz)*(y1-y0)";
             case "staircase", "stairs" -> "y==y0+floor((x-x0)/max(1," + th + "))";
-            case "diagonal", "line", "polyline" ->
+            case "diagonal", "line" ->
                     "abs((x-x0)/(x1-x0+0.001)-(z-z0)/(z1-z0+0.001))<=" + th + "/max(rx,rz)";
             case "checker" -> "mod(x+y+z,2)==0";
             case "lattice" -> "mod(x-x0,3)==0 || mod(y-y0,3)==0 || mod(z-z0,3)==0";
             case "star" -> "sqrt((x-cx)^2+(z-cz)^2)<=" + rad
                     + "*(0.6+0.4*cos(5*atan2(z-cz,x-cx))) && y>=y0 && y<=y0+" + th;
             case "shell" -> "1";
-            case "noise" -> "mod(abs(floor(sin(x*12.9898+y*78.233+z*37.719)*43758.5453)),1)<0.5";
+            case "noise" -> "noise3(x*" + freq + ",y*" + freq + ",z*" + freq + ")<0.5";
             case "revolve" -> "abs(sqrt((x-cx)^2+(z-cz)^2)-(" + rad
                     + "*sin(pi*t)))<=" + th;
-            default -> "1";
+            default -> throw new ShapeException("未知快捷形状「" + shape
+                    + "」；请使用已列出的 shape，或直接写 where 数学谓词");
         };
     }
 

@@ -1,0 +1,255 @@
+[
+  {
+    "jsonrpc": "2.0",
+    "id": 100,
+    "method": "tools/call",
+    "params": { "name": "agent_register", "arguments": { "name": "总协调" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 101,
+    "method": "tools/call",
+    "params": {
+      "name": "claim_bounds",
+      "arguments": { "agentId": "<main>", "bounds": [0, 64, 0, 63, 96, 31], "wait": true }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 102,
+    "method": "tools/call",
+    "params": { "name": "survey_terrain", "arguments": { "agentId": "<main>", "root": true } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 103,
+    "method": "tools/call",
+    "params": {
+      "name": "create_region",
+      "arguments": {
+        "agentId": "<main>",
+        "name": "西翼",
+        "description": "x 0..31，与东翼在 x=31/32 结构缝对齐，楼板标高 y=64",
+        "bounds": [0, 64, 0, 31, 96, 31],
+        "focus": false
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 104,
+    "method": "tools/call",
+    "params": {
+      "name": "create_region",
+      "arguments": {
+        "agentId": "<main>",
+        "name": "东翼",
+        "description": "x 32..63，与西翼共享 x=31/32 接缝，楼板标高 y=64",
+        "bounds": [32, 64, 0, 63, 96, 31],
+        "focus": false
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 105,
+    "method": "tools/call",
+    "params": { "name": "release_claim", "arguments": { "agentId": "<main>" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 110,
+    "method": "tools/call",
+    "params": { "name": "agent_register", "arguments": { "name": "西翼组" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 111,
+    "method": "tools/call",
+    "params": {
+      "name": "claim_bounds",
+      "arguments": { "agentId": "<A>", "bounds": [0, 64, 0, 31, 96, 31], "wait": true }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 112,
+    "method": "tools/call",
+    "params": {
+      "name": "create_region",
+      "arguments": {
+        "agentId": "<A>",
+        "name": "西翼主体",
+        "description": "claim_bounds 已自动在总根区下建一级子区(西翼范围)并聚焦；这里在其下再划二级子区(主体 y≤80)，最多嵌套2层",
+        "bounds": [0, 64, 0, 31, 80, 31],
+        "focus": true
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 113,
+    "method": "tools/call",
+    "params": {
+      "name": "draw_shape",
+      "arguments": {
+        "agentId": "<A>",
+        "region": [0, 64, 0, 31, 64, 31],
+        "block": "minecraft:stone_bricks",
+        "where": "1"
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 114,
+    "method": "tools/call",
+    "params": {
+      "name": "draw_shape",
+      "arguments": {
+        "agentId": "<A>",
+        "region": [0, 65, 0, 31, 72, 31],
+        "block": "minecraft:stone_bricks",
+        "where": "abs(x-cx)>=rx-0.5 || abs(z-cz)>=rz-0.5",
+        "mode": "add"
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 115,
+    "method": "tools/call",
+    "params": { "name": "validate_build", "arguments": { "agentId": "<A>", "maxComponents": 1 } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 116,
+    "method": "tools/call",
+    "params": {
+      "name": "submit_build",
+      "arguments": { "agentId": "<A>", "summary": "西翼：石砖楼板 y=64 + 外墙 y=65..72" }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 117,
+    "method": "tools/call",
+    "params": { "name": "get_build_status", "arguments": { "agentId": "<A>" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 118,
+    "method": "tools/call",
+    "params": {
+      "name": "update_region",
+      "arguments": { "agentId": "<A>", "id": "<西翼主体 regionId>", "status": "DONE", "progress": 100 }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 119,
+    "method": "tools/call",
+    "params": { "name": "agent_heartbeat", "arguments": { "agentId": "<A>" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 120,
+    "method": "tools/call",
+    "params": { "name": "agent_register", "arguments": { "name": "东翼组" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 121,
+    "method": "tools/call",
+    "params": {
+      "name": "claim_bounds",
+      "arguments": { "agentId": "<B>", "bounds": [32, 64, 0, 63, 96, 31], "wait": true }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 122,
+    "method": "tools/call",
+    "params": {
+      "name": "create_region",
+      "arguments": {
+        "agentId": "<B>",
+        "name": "东翼主体",
+        "description": "claim_bounds 已自动建一级子区(东翼范围)；这里在其下再划二级子区(主体 y≤80)，与西翼标高一致",
+        "bounds": [32, 64, 0, 63, 80, 31],
+        "focus": true
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 123,
+    "method": "tools/call",
+    "params": {
+      "name": "draw_shape",
+      "arguments": {
+        "agentId": "<B>",
+        "region": [32, 64, 0, 63, 72, 31],
+        "block": "minecraft:stone_bricks",
+        "where": "y==64 || abs(x-cx)>=rx-0.5 || abs(z-cz)>=rz-0.5"
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 124,
+    "method": "tools/call",
+    "params": {
+      "name": "submit_build",
+      "arguments": { "agentId": "<B>", "summary": "东翼：楼板 y=64 + 外墙 y=65..72，与西翼标高一致" }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 125,
+    "method": "tools/call",
+    "params": {
+      "name": "update_region",
+      "arguments": { "agentId": "<B>", "id": "<东翼主体 regionId>", "status": "DONE", "progress": 100 }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 130,
+    "method": "tools/call",
+    "params": { "name": "list_claims", "arguments": {} }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 131,
+    "method": "tools/call",
+    "params": { "name": "review_build", "arguments": { "agentId": "<main>", "gap": 1 } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 132,
+    "method": "tools/call",
+    "params": {
+      "name": "capture",
+      "arguments": { "agentId": "<main>", "mode": "world", "view": "around", "reason": "验收通过后复核整体外观与西翼/东翼接缝过渡" }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 140,
+    "method": "tools/call",
+    "params": { "name": "release_claim", "arguments": { "agentId": "<A>" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 141,
+    "method": "tools/call",
+    "params": { "name": "release_claim", "arguments": { "agentId": "<B>" } }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": 142,
+    "method": "tools/call",
+    "params": { "name": "agent_leave", "arguments": { "agentId": "<main>" } }
+  }
+]

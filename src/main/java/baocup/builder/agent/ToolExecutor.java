@@ -315,11 +315,14 @@ public final class ToolExecutor {
         JsonObject result = writeResultObject("draw_shape", write);
         result.addProperty("note", compiled.note());
         result.addProperty("evaluatedCells", compiled.evaluated());
+        result.addProperty("candidateCells", compiled.cells().size());
+        result.addProperty("candidateVolume", compiled.candidateVolume());
         result.add("compiledRegion", box(compiled.actualRegion()));
-        long evaluated = compiled.evaluated();
-        double ratio = evaluated <= 0 ? 0.0 : (double) write.placed / evaluated;
+        long candidateVolume = compiled.candidateVolume();
+        double ratio = candidateVolume <= 0 ? 0.0
+                : (double) compiled.cells().size() / candidateVolume;
         result.addProperty("hitRatio", Math.round(ratio * 10000) / 10000.0);
-        if (evaluated > 100 && ratio < 0.05) {
+        if (candidateVolume > 100 && ratio < 0.05) {
             result.addProperty("hint", "命中率仅 " + (Math.round(ratio * 10000) / 100.0)
                     + "%：region 与 where 很可能不匹配，先用 read_state(detail=region) "
                     + "核对墙体/地面实际所在坐标，别按记忆里的区间继续画");

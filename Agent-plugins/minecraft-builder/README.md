@@ -15,6 +15,10 @@ inherits it read-only on `agent_register` and cannot modify it. `claim_bounds` c
 that root and auto-creates a focused level-1 sub-region (the root never changes); agents may
 `create_region` a level-2 sub-region inside it, with nesting capped at two levels.
 
+For a simple single-agent build, keep the wand held and omit `agentId`; this uses the current wand
+task directly and skips registration and region claims. Register an agent when task isolation or
+multi-agent coordination is needed.
+
 **Multi-agent builds must partition.** With two or more registered agents, modeling directly in the
 root region is rejected: each agent must `claim_bounds` a non-overlapping level-1 sub-region (auto-
 created and focused) before building (`limits.requireSubregionsMultiAgent`, default on; single-agent

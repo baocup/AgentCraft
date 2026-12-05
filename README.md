@@ -31,10 +31,12 @@
    {"mcpServers":{"minecraft-builder":{"type":"http","url":"http://127.0.0.1:8765/mcp"}}}
    ```
 
-3. Agent 先调 `get_context` 拿到 `taskId` 与选区，再用 `survey_terrain` 读懂选区原始地形（高度图、坡度、水域/植被/既有建筑、可建台地与挖填土方），据此规划建筑如何与地形结合，然后建模、拍照、`submit_build` 提交。
+3. Agent 调 `get_context` 确认选区后即可开始单体建造；平坦场地可省略 `survey_terrain`，要贴坡、跨水或避让既有建筑时再勘测。常见构件用 `build_component`，自由造型用 `draw_shape`，细节用 `place_blocks`；需要检查外观时 `capture`，完成后 `submit_build`。
 4. 右键手杖，在「Agent 输出」页可看外部 Agent 的动作日志。
 
 工具清单、坐标规则、形状表达式都在 `skills/minecraft-builder/SKILL.md`，参数 schema 由 MCP 的 `tools/list` 实时返回。
+
+单 Agent 手持手杖时省略 `agentId` 即可直接建造，无需注册或认领区域。只有任务隔离或多 Agent 并行时才调用 `agent_register`；多 Agent 必须先认领互不重叠的区域。
 
 ### 多 Agent 同时建造
 

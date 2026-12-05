@@ -12,7 +12,7 @@
 
 ## 快速开始
 
-1. 启动游戏（单人世界或多人服务器均可），手持**外部建造手杖**：右键开 GUI 点「选根区」武装，再左键两点选好**总根区**（第二点落下自动退出选点），并**一直保持手持**。总根区玩家专属：多 Agent 注册时继承它（只读），再各自 `claim_bounds` 认领一级子区施工。单人链路也可让 Agent 调 `request_bounds`（不带 agentId）设界。
+1. 启动游戏（单人世界或多人服务器均可），手持**外部建造手杖**：右键开 GUI 点「选根区」武装，再左键两点选好**总根区**（第二点落下自动退出选点），并**一直保持手持**。总根区玩家专属：多 Agent 注册时继承它（只读），再各自 `claim_bounds` 认领一级子区施工。单 Agent 不必注册或认领；不带 `agentId` 就能在当前手杖任务内建造，也可先调用 `request_bounds` 设界。
 2. 确认客户端日志有 `[建造] 本地 MCP 已监听 http://127.0.0.1:8765/mcp`。
 3. 在 Agent 里配置 MCP server：
 
@@ -20,8 +20,8 @@
    {"mcpServers":{"minecraft-builder":{"type":"http","url":"http://127.0.0.1:8765/mcp"}}}
    ```
 
-4. 让 Agent 先调 `get_context`，确认 `taskId` 与 `bounds`。
-5. 它建模（`draw_shape` / `place_blocks` / `remove_blocks`）、`capture` 自检，循环修正。
+4. 让 Agent 调 `get_context` 确认 `bounds`。平坦场地上的单体可直接建模；贴坡、跨水或需避让既有建筑时再调 `survey_terrain`。
+5. 常见结构用 `build_component`，自由造型用 `draw_shape`，细节用 `place_blocks`；需要检查外观时调用 `capture`，按回执迭代修正。
 6. 最后 `submit_build`，服务端按 `blocksPerTick` 分批写入并归档新版本。
 
 ## 目录

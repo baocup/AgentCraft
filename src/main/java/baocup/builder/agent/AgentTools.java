@@ -49,19 +49,19 @@ public final class AgentTools {
             例如椭球：(x-cx)^2/rx^2+(y-cy)^2/ry^2+(z-cz)^2/rz^2<=1
             圆柱：(x-cx)^2+(z-cz)^2<=rx^2 && y>=y0 && y<=y1
             斜屋顶：y<=y1-(abs(x-cx)/rx)*(y1-y0)*0.6
-            用 && || ! 可以做任意并集 / 差集 / 交集，形状没有任何白名单限制。""";
+            用 && || ! 可以做任意并集 / 差集 / 交集；where 表达式不受快捷形状名单限制。""";
 
-    /** 内置快捷形状只是帮模型少写式子，不是允许清单；where 表达式永远优先。 */
+    /** 内置快捷形状只是帮模型少写式子；任意自定义几何仍可用 where 表达。 */
     public static final String SHORTCUT_SHAPES = """
             可选快捷形状 shape（配 params；给了 where 时 where 优先）：
-            box / hollow_box / frame / plane / line / diagonal / polyline / rect / circle / ellipse /
-            sphere / ellipsoid / cylinder / cone / truncated_cone / pyramid / tetrahedron / triangle /
-            polygon / prism / torus / arc / spiral / helix / wave / paraboloid / hyperboloid /
-            superellipse / rounded_box / ring / star / cross / checker / noise / lattice / staircase /
-            dome / gable_roof / hip_roof / arch / vault / shell（只取外表面）/ extrude / revolve。
-            params 常用键：radius, innerRadius, rx, ry, rz, thickness, axis, start, end, points,
-            segments, turns, height, width, frequency, amplitude, phase, seed, hollow, facing, steps。
-            不在列表里的形状名也允许：直接写 where 表达式即可，本地不会报错。""";
+            box / prism / rect / plane / hollow_box / frame / rounded_box / cross /
+            sphere / ellipsoid / oval / circle / disc / ellipse / cylinder / column /
+            tube / hollow_cylinder / ring / annulus / cone / truncated_cone / pyramid / triangle /
+            octahedron / torus / arc / spiral / helix / wave / sin_wave / paraboloid /
+            hyperboloid / superellipse / dome / vault / arch / gable_roof / hip_roof /
+            staircase / stairs / diagonal / line / checker / lattice / star / noise / shell / revolve。
+            params 按形状读取；支持 radius, innerRadius, thickness, turns, frequency, amplitude, power。
+            未知 shape 会明确报错。任意新造型请省略 shape，直接用 where 数学谓词表达。""";
 
     public static final List<Tool> ALL = List.of(
             new Tool(READ_STATE, """
@@ -110,7 +110,8 @@ public final class AgentTools {
                     """),
             new Tool(DRAW_SHAPE, """
                     按形状 / 数学表达式一次生成一片体素，是大规模建模的主要工具。
-                    必须给 region（绝对坐标包围盒 [x1,y1,z1,x2,y2,z2]）和 block。
+                    必须给 region（绝对坐标包围盒 [x1,y1,z1,x2,y2,z2]）、block，
+                    并提供 where 或有效快捷 shape。若确实要填满整个 region，请显式传 where="1"。
                     形状完全自由：既可以直接写 where 数学谓词，也可以选内置快捷形状，两者可组合。
                     """ + EXPRESSION_SYNTAX + "\n" + SHORTCUT_SHAPES + """
                     mode=set 覆盖、add 只填空气、erase 清空、replace 只替换指定旧方块；
@@ -126,17 +127,21 @@ public final class AgentTools {
                         "description":"[x1,y1,z1,x2,y2,z2] 绝对世界整数坐标包围盒"},
                       "block":{"type":"string","description":"方块 id，如 minecraft:stone_bricks"},
                       "where":{"type":"string","description":"任意数学谓词表达式；给了它就用它决定哪些格子被填充"},
-                      "shape":{"type":"string","description":"可选快捷形状名，不在列表里也不会报错"},
-                      "params":{"type":"object","description":"快捷形状参数，可写任意自定义键"},
+                      "shape":{"type":"string","enum":["box","prism","rect","plane","hollow_box","frame","rounded_box","cross","sphere","ellipsoid","oval","circle","disc","ellipse","cylinder","column","tube","hollow_cylinder","ring","annulus","cone","truncated_cone","pyramid","triangle","octahedron","torus","arc","spiral","helix","wave","sin_wave","paraboloid","hyperboloid","superellipse","dome","vault","arch","gable_roof","hip_roof","staircase","stairs","diagonal","line","checker","lattice","star","noise","shell","revolve"],"description":"可选快捷形状；未知名称会报错，自定义造型请用 where"},
+                      "params":{"type":"object","description":"快捷形状参数；支持 radius、innerRadius、thickness、turns、frequency、amplitude、power，具体由所选 shape 决定"},
                       "mode":{"type":"string","enum":["set","add","erase","replace"],"description":"默认 set"},
                       "replaceBlock":{"type":"string","description":"mode=replace 时只替换这个方块 id"},
                       "shell":{"type":"boolean","description":"只保留外表面，默认 false"},
                       "vars":{"type":"object",
                         "description":"let 绑定：变量名 -> 数字或表达式，如 {\\\"H\\\":\\\"-52+grid(x,9)*3\\\"}；在 where 里直接引用 H，避免同一公式在墙/屋顶/窗里抄三遍"},
-                      "clone":{"type":"object",
-                        "description":"阵列：{\\\"offset\\\":[dx,dy,dz],\\\"count\\\":3}，把本次几何按偏移复制 count 份（含原来 1 份），最多 64 份"},
-                      "mirror":{"type":"object",
-                        "description":"镜像：{\\\"axis\\\":\\\"x\\\"|\\\"y\\\"|\\\"z\\\",\\\"at\\\":坐标}，把本次几何沿该轴镜像一份；可与 clone 叠加"},
+                      "clone":{"type":"object","properties":{
+                        "offset":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"每份的 [dx,dy,dz]"},
+                        "count":{"type":"integer","minimum":1,"maximum":64,"description":"总份数，含原形"}
+                      },"required":["offset"],"description":"按偏移阵列；变换后仍受单次体素预算约束"},
+                      "mirror":{"type":"object","properties":{
+                        "axis":{"type":"string","enum":["x","y","z"]},
+                        "at":{"type":"number","description":"镜像平面坐标；省略时使用 region 中心"}
+                      },"required":["axis"],"description":"沿指定轴镜像一份；副本必须位于当前建造区内，可与 clone 叠加"},
                       "state":{"type":"string","description":"可选 BlockState 属性串"}
                     },"required":["region","block"]}
                     """),
@@ -160,7 +165,7 @@ public final class AgentTools {
                         "description":"[x,y,z] 绝对坐标列表"},
                       "region":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6},
                       "where":{"type":"string","description":"谓词，只删满足条件的格子"},
-                      "shape":{"type":"string","description":"快捷形状，配合 params 使用"},
+                      "shape":{"type":"string","description":"有效快捷形状名，配合 params 使用；未知名称会报错"},
                       "params":{"type":"object","description":"快捷形状参数"},
                       "block":{"type":"string","description":"只删这个方块 id；单独用可清掉该类型的所有格子"},
                       "blockIds":{"type":"array","items":{"type":"string"},
