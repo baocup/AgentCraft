@@ -547,19 +547,23 @@ public final class ClientBuildHost {
                         + "优先用它而不是手搓 draw_shape：墙基分段台地化不贴山成丝带、陡坡自动切段不留竖洞、"
                         + "转角列必覆盖、连续女墙 + 步道 + 门塔同高、屋顶闭合、楼梯朝向正确。"
                         + "type 可选 wall / roof / stair / terrace / tower / arch / room / floor。"
-                        + "通用参数：block（主材）、palette（{wall,roof,floor,trim,...} 配色）、"
+                        + "通用参数：block（按构件类型映射主材）、palette 对象（wall/roof/roofTrim/floor/trim/foundation/glass/door 等配色）、"
                         + "footprint=[x1,z1,x2,z2] 或 center=[x,z]+radius 或 path=[[x,z],...] 或 from/to 定位。"
                         + "wall：path(≥2 点)/h/thick/parapet/walkway/maxStep/base=terrain|level/level/closed/gates/gateWidth/gateHeight；"
                         + "roof：footprint、style=gable|hip|flat|cone|dome、pitch、overhang、wallTop、gableClosed；"
                         + "stair：from/to、width、step；terrace：footprint、levels；tower：center、radius、h、crenel；"
-                        + "arch：from/to、span、rise；room：footprint、h、door/window；floor：footprint、block。"
+                        + "arch：from/to、span、rise；room：footprint、floorY、h、对称 windows/windowEvery/windowHeight、doorSide/doorWidth；floor：footprint、y、block。"
                         + "每次调用记入参数化意图日志（落盘），崩溃后可 replay_intents 幂等重建。"
                         + "结果在本地，核对后 submit_build 落进世界；单次格数超上限会 truncated 并提示拆分。",
                 """
                         {"type":"object","properties":{
                           "type":{"type":"string","enum":["wall","roof","stair","terrace","tower","arch","room","floor"]},
                           "block":{"type":"string","description":"主材方块 id"},
-                          "palette":{"type":"object","description":"分配色：wall/roof/floor/trim/door/window 等 -> 方块 id"},
+                          "palette":{"type":"object","description":"分配色；支持 wall/roof/roofTrim/floor/trim/foundation/glass/door/stair/fence/light -> 方块 id",
+                            "properties":{"wall":{"type":"string"},"roof":{"type":"string"},"roofTrim":{"type":"string"},
+                              "floor":{"type":"string"},"trim":{"type":"string"},"foundation":{"type":"string"},
+                              "glass":{"type":"string"},"door":{"type":"string"},"stair":{"type":"string"},
+                              "fence":{"type":"string"},"light":{"type":"string"}}},
                           "footprint":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,
                             "description":"[x1,z1,x2,z2] 占地范围"},
                           "center":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
@@ -569,6 +573,14 @@ public final class ClientBuildHost {
                           "from":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
                           "to":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
                           "h":{"type":"integer"},"thick":{"type":"integer"},"height":{"type":"integer"},
+                          "floorY":{"type":"integer","description":"room 地板绝对 Y；省略时贴合地形最高列"},
+                          "ceiling":{"type":"boolean","description":"room 是否封闭天花，默认 true"},
+                          "windows":{"type":"boolean","description":"room 是否按间隔生成对称窗户，默认 true"},
+                          "windowEvery":{"type":"integer","minimum":1,"description":"窗户间隔，默认 3"},
+                          "windowHeight":{"type":"integer","minimum":1,"description":"窗户高度，默认 1"},
+                          "doorSide":{"type":"string","enum":["north","south","east","west"],"description":"门所在外墙，默认 south"},
+                          "doorWidth":{"type":"integer","minimum":1,"description":"门洞宽度；默认 2，会生成完整双扇门"},
+                          "doorHeight":{"type":"integer","minimum":2,"maximum":2,"description":"原版门固定为 2 格高"},
                           "style":{"type":"string","enum":["gable","hip","flat","cone","dome"],"description":"屋顶样式，默认 gable"},
                           "pitch":{"type":"number"},"overhang":{"type":"integer","minimum":0},"wallTop":{"type":"integer"},
                           "gableClosed":{"type":"boolean","description":"style=gable 时是否补齐两端山墙，默认 true"},
@@ -1615,8 +1627,12 @@ public final class ClientBuildHost {
                 components.addProperty(intent.type(), Json.integer(components, intent.type(), 0) + 1);
                 switch (intent.type()) {
                     case "wall", "tower" -> hasWall = true;
+                    case "room" -> {
+                        hasWall = true;
+                        hasFloor = true;
+                    }
                     case "roof" -> hasRoof = true;
-                    case "floor", "room", "terrace" -> hasFloor = true;
+                    case "floor", "terrace" -> hasFloor = true;
                     default -> { }
                 }
             }

@@ -323,9 +323,9 @@ public final class ToolExecutor {
                 : (double) compiled.cells().size() / candidateVolume;
         result.addProperty("hitRatio", Math.round(ratio * 10000) / 10000.0);
         if (candidateVolume > 100 && ratio < 0.05) {
-            result.addProperty("hint", "命中率仅 " + (Math.round(ratio * 10000) / 100.0)
-                    + "%：region 与 where 很可能不匹配，先用 read_state(detail=region) "
-                    + "核对墙体/地面实际所在坐标，别按记忆里的区间继续画");
+            result.addProperty("hint", "命中率偏低（" + (Math.round(ratio * 10000) / 100.0)
+                    + "%）。柱列、边线、窗格等稀疏造型可能完全正常；如果目标应为实心面，"
+                    + "再用 read_state(detail=region) 核对坐标范围与谓词");
         }
         outcome.result = Json.GSON.toJson(result);
         outcome.log = "形状编译：" + compiled.note() + "；写入 " + write.placed
@@ -650,18 +650,25 @@ public final class ToolExecutor {
                 + "环境能读本地文件时可直接打开 PNG 核对，否则用 read_state 核对建筑状态";
         result.addProperty("mode", terrainRendered ? "world" : "session");
         result.addProperty("terrainRendered", terrainRendered);
-        if (terrainRendered) {
-            result.addProperty("terrainBlocks", terrain.size());
+        boolean worldRequested = terrainBounds != null;
+        if (worldRequested) {
+            result.addProperty("terrainBlocks", terrain == null ? 0 : terrain.size());
             result.addProperty("unloadedColumns", unloadedColumns);
+            result.addProperty("worldCaptureFallback", !terrainRendered);
+        }
+        if (terrainRendered) {
             result.addProperty("note", attach
                     + "；已合并真实地形（" + terrain.size() + " 格地表）作为环境，可据此判断建筑与周边关系；"
                     + "植被以方块近似、实体 / 光照未渲染"
                     + (unloadedColumns > 0 ? "；有 " + unloadedColumns + " 列区块未加载，边缘可能露出占位基准面" : ""));
         } else {
-            result.addProperty("note", attach
-                    + "；照片只含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，"
-                    + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，不要据此判断周边环境；"
-                    + "要看真实环境用 capture(mode=world)");
+            String fallback = worldRequested
+                    ? "；请求了 world 模式，但没有采样到真实地形（unloadedColumns=" + unloadedColumns
+                            + "），先加载建筑附近区块后重拍"
+                    : "；照片只含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，"
+                            + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，不要据此判断周边环境；"
+                            + "要看真实环境用 capture(mode=world)";
+            result.addProperty("note", attach + fallback);
         }
         result.addProperty("localReport", batch.localReport);
         result.addProperty("totalBlocks", world.realSize());
