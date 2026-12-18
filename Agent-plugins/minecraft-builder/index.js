@@ -11,7 +11,7 @@
  * `toolCallTimeoutMs`. `${credential:...}` templates are resolved by
  * mcp-manager, so a token may stay in the credentials provider.
  */
-import { readFileSync } from 'node:fs'
+import { fingerprint, normalizedText } from './skill-source.js'
 import { fileURLToPath } from 'node:url'
 
 /** Loader diagnostics name. */
@@ -71,13 +71,14 @@ function parseFrontmatter(text) {
 
 /** The skill definition read from the bundled instruction file. */
 function skillDefinition() {
-  const text = readFileSync(SKILL_FILE, 'utf8')
+  const text = normalizedText(SKILL_FILE)
+  const release = fingerprint()
   const { fields, body } = parseFrontmatter(text)
   const definition = {
     name: asString(fields.name) ?? 'minecraft-builder',
     description: asString(fields.description)
       ?? 'Builds structures in a running Minecraft client through its local MCP server.',
-    content: body.trimStart(),
+    content: `技能 v${release.version} · SHA-256 ${release.sha256}\n\n${body.trimStart()}`,
     path: fileURLToPath(SKILL_FILE),
     source: 'runtime',
     resourceBase: { kind: 'directory', path: fileURLToPath(SKILL_DIR) },

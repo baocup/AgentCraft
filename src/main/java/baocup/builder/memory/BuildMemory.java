@@ -18,6 +18,28 @@ import baocup.builder.util.Bounds;
  */
 public final class BuildMemory {
     public String taskId = "";
+    /** 源手杖任务同时是项目标识。代理的根区与禁建区来自该源，不能由客户端自行指定。 */
+    public String projectId = "";
+    public String worldId = "";
+    public String registeredAgent = "";
+    public long permissionRevision;
+    public Map<String, Receipt> receipts = new LinkedHashMap<>();
+    public String lastCommitId = "";
+    public com.google.gson.JsonObject reviewPlan;
+    public transient com.google.gson.JsonObject progress;
+    public record Receipt(baocup.builder.agent.CommitProtocol.Header header,
+                          List<String> hashes, com.google.gson.JsonObject result) {}
+
+    public String project() {
+        return projectId == null || projectId.isBlank() ? taskId : projectId;
+    }
+
+    public String permissionVersion() {
+        return baocup.builder.agent.CommitProtocol.fingerprint(worldId + "|" + project() + "|" + dimension
+                + "|" + permissionRevision + "|" + baocup.builder.util.Json.GSON.toJson(bounds)
+                + "|" + baocup.builder.util.Json.GSON.toJson(safeForbiddenZones()));
+    }
+
     public String ownerUuid = "";
     public String ownerName = "";
     public String dimension = "minecraft:overworld";
@@ -87,10 +109,13 @@ public final class BuildMemory {
 
     public static final class VersionLine {
         public int version;
+        public boolean archived;
         public long ts;
         public String instruction = "";
         public int blocks;
         public String digest = "";
+        /** digest 绑定本次差量，archiveHash 单独绑定合并后的整份 gzip 文件。 */
+        public String archiveHash = "";
 
         public VersionLine() {
         }
@@ -204,6 +229,7 @@ public final class BuildMemory {
     }
 
     public void resetRegions(Bounds rootBounds) {
+        permissionRevision++;
         bounds = rootBounds == null ? null : rootBounds.copy();
         hasBounds = bounds != null;
         regions = new ArrayList<>();

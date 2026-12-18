@@ -1,22 +1,15 @@
 package baocup.builder.memory;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.io.Writer;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.zip.GZIPInputStream;
-import java.util.zip.GZIPOutputStream;
 
 import com.google.gson.JsonObject;
 import com.google.gson.reflect.TypeToken;
@@ -32,6 +25,12 @@ public final class MemoryStore {
     private final Path blocksDir;
     private final Path capturesDir;
     private final Path selectionFile;
+    private String worldId;
+    private final Map<String, JsonObject> indexEntries = new java.util.TreeMap<>();
+    private final java.util.Set<String> damaged = new java.util.HashSet<>();
+
+    public String worldId() { return worldId; }
+    public boolean damaged(String taskId) { return damaged.contains(taskId); }
 
     public MemoryStore(Path gameDir) {
         this.root = gameDir.resolve("config/agentcraft/memory");
@@ -47,7 +46,7 @@ public final class MemoryStore {
 
     /** 某个任务的照片目录：config/agentcraft/memory/captures/&lt;taskId&gt;/ */
     public Path captureDir(String taskId) {
-        return capturesDir.resolve(taskId);
+        return capturesDir.resolve(AtomicFiles.id(taskId));
     }
 
     public void init() {
@@ -55,13 +54,18 @@ public final class MemoryStore {
             Files.createDirectories(tasks);
             Files.createDirectories(blocksDir);
             Files.createDirectories(capturesDir);
+            Path file = root.resolve("world.id");
+            if (Files.notExists(file)) AtomicFiles.text(file, java.util.UUID.randomUUID().toString());
+            worldId = java.util.UUID.fromString(Files.readString(file).trim()).toString();
         } catch (IOException e) {
-            BuilderMod.LOGGER.error("[建造] 无法创建记忆目录 {}", root, e);
+            throw new UncheckedIOException("无法初始化建造存储", e);
         }
     }
 
     public Map<String, BuildMemory> loadAll() {
         Map<String, BuildMemory> out = new LinkedHashMap<>();
+        indexEntries.clear();
+        damaged.clear();
         if (!Files.isDirectory(tasks)) {
             return out;
         }
@@ -69,21 +73,24 @@ public final class MemoryStore {
         try (var stream = Files.list(tasks)) {
             stream.filter(p -> p.getFileName().toString().endsWith(".json")).forEach(files::add);
         } catch (IOException e) {
-            BuilderMod.LOGGER.error("[建造] 扫描记忆文件失败", e);
-            return out;
+            throw new UncheckedIOException("扫描记忆文件失败", e);
         }
         files.sort(Comparator.comparing(p -> p.getFileName().toString()));
         for (Path file : files) {
             try {
                 String text = Files.readString(file, StandardCharsets.UTF_8);
                 BuildMemory memory = Json.PRETTY.fromJson(text, BuildMemory.class);
-                if (memory != null && memory.taskId != null && !memory.taskId.isBlank()) {
-                    ensureCollections(memory);
-                    memory.dirty = false;
-                    out.put(memory.taskId, memory);
+                if (memory == null || !file.getFileName().toString().equals(AtomicFiles.id(memory.taskId) + ".json")
+                        || !worldId.equals(memory.worldId)) {
+                    throw new IllegalArgumentException("世界或任务标识不符，旧档仅允许只读导入");
                 }
+                ensureCollections(memory);
+                memory.dirty = false;
+                out.put(memory.taskId, memory);
+                indexEntries.put(memory.taskId, indexEntry(memory));
             } catch (Exception e) {
-                BuilderMod.LOGGER.warn("[建造] 跳过损坏的记忆文件 {}：{}", file, e.getMessage());
+                damaged.add(file.getFileName().toString().replaceFirst("[.]json$", ""));
+                BuilderMod.LOGGER.warn("[建造] 已隔离记忆文件 {}：{}", file, e.getMessage());
             }
         }
         return out;
@@ -91,6 +98,7 @@ public final class MemoryStore {
 
     private static void ensureCollections(BuildMemory m) {
         if (m.instructions == null) m.instructions = new ArrayList<>();
+        if (m.receipts == null) m.receipts = new LinkedHashMap<>();
         if (m.logs == null) m.logs = new ArrayList<>();
         if (m.versions == null) m.versions = new ArrayList<>();
         if (m.materials == null) m.materials = new LinkedHashMap<>();
@@ -106,9 +114,26 @@ public final class MemoryStore {
 
     public void save(BuildMemory memory) {
         ensureCollections(memory);
-        writeJson(tasks.resolve(memory.taskId + ".json"), Json.PRETTY.toJson(memory));
-        writeIndex();
+        if (damaged(memory.taskId) || !worldId.equals(memory.worldId)) {
+            throw new IllegalStateException("任务记录异常或非本世界，禁止覆盖");
+        }
+        AtomicFiles.text(tasks.resolve(AtomicFiles.id(memory.taskId) + ".json"), Json.PRETTY.toJson(memory));
         memory.dirty = false;
+        // tasks/<id>.json 是唯一版本指针。可重建的浏览索引不参与事务提交。
+        try { indexEntries.put(memory.taskId, indexEntry(memory)); writeIndex(); }
+        catch (RuntimeException e) { BuilderMod.LOGGER.warn("[建造] 索引稍后重建", e); }
+    }
+
+    private static JsonObject indexEntry(BuildMemory m) {
+        JsonObject entry = new JsonObject();
+        entry.addProperty("taskId", m.taskId);
+        entry.addProperty("owner", m.ownerName);
+        entry.addProperty("dimension", m.dimension);
+        entry.addProperty("version", m.version);
+        entry.addProperty("updatedAt", m.updatedAt);
+        entry.addProperty("brief", m.userBrief);
+        entry.addProperty("file", m.taskId + ".json");
+        return entry;
     }
 
     private void writeIndex() {
@@ -116,100 +141,69 @@ public final class MemoryStore {
         index.addProperty("version", 1);
         index.addProperty("updatedAt", System.currentTimeMillis());
         com.google.gson.JsonArray list = new com.google.gson.JsonArray();
-        try (var stream = Files.list(tasks)) {
-            stream.filter(p -> p.getFileName().toString().endsWith(".json")).sorted().forEach(file -> {
-                try {
-                    BuildMemory m = Json.PRETTY.fromJson(Files.readString(file, StandardCharsets.UTF_8), BuildMemory.class);
-                    if (m == null) return;
-                    JsonObject o = new JsonObject();
-                    o.addProperty("taskId", m.taskId);
-                    o.addProperty("owner", m.ownerName);
-                    o.addProperty("dimension", m.dimension);
-                    o.addProperty("version", m.version);
-                    o.addProperty("updatedAt", m.updatedAt);
-                    o.addProperty("brief", m.userBrief);
-                    o.addProperty("file", file.getFileName().toString());
-                    list.add(o);
-                } catch (Exception ignored) {
-                    // 单个损坏文件不影响索引
-                }
-            });
-        } catch (IOException e) {
-            BuilderMod.LOGGER.warn("[建造] 重建记忆索引失败：{}", e.getMessage());
-        }
+        indexEntries.values().forEach(list::add);
         index.add("tasks", list);
-        writeJson(root.resolve("index.json"), Json.PRETTY.toJson(index));
+        AtomicFiles.text(root.resolve("index.json"), Json.PRETTY.toJson(index));
     }
 
     /**
      * 归档完整方块图。先写临时文件 + fsync，再原子改名：
      * 崩溃在写一半时不会留下损坏的归档，否则「从归档恢复」这条路本身就不可靠。
      */
-    public void savePlacements(String taskId, int version, List<Placement> placements) {
-        Path file = blocksDir.resolve(taskId + "-v" + version + ".json.gz");
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        try {
-            Files.createDirectories(file.getParent());
-            try (var out = new java.io.FileOutputStream(tmp.toFile());
-                 Writer writer = new OutputStreamWriter(new GZIPOutputStream(out), StandardCharsets.UTF_8)) {
-                Json.GSON.toJson(placements, writer);
-                writer.flush();
-                out.getFD().sync();
-            }
-            try {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException e) {
-            BuilderMod.LOGGER.warn("[建造] 保存方块图失败：{}", e.getMessage());
-        }
+    public String savePlacements(String taskId, int version, List<Placement> placements) {
+        if (damaged(taskId)) throw new IllegalStateException("已隔离任务禁止覆盖归档");
+        return AtomicFiles.gzip(archive(taskId, version), placements);
     }
 
-    /** 提交事务日志目录：config/agentcraft/memory/journal/ */
-    public Path journalDir() {
-        return root.resolve("journal");
+    public Path journalDir() { return root.resolve("journal-v2"); }
+
+    private Path archive(String taskId, int version) {
+        if (version < 0) throw new IllegalArgumentException("归档版本必须非负");
+        return blocksDir.resolve(AtomicFiles.id(taskId) + "-v" + version + ".json.gz");
+    }
+
+    public boolean hasArchive(String taskId, int version) {
+        return Files.isRegularFile(archive(taskId, version));
+    }
+
+    /** 仅文件存在不能说明已确认（例如版本指针发布前中断）。 */
+    public String archiveHash(BuildMemory m, int version) {
+        if (version <= 0 || version > m.version) return "";
+        for (var v : m.versions) if (v.version == version && v.archived
+                && v.archiveHash != null && v.archiveHash.matches("[a-f0-9]{64}")) return v.archiveHash;
+        return "";
+    }
+
+    public boolean confirmed(BuildMemory m, int version) {
+        return !archiveHash(m, version).isEmpty() && hasArchive(m.taskId, version);
     }
 
     public List<Placement> loadPlacements(String taskId, int version) {
-        Path file = blocksDir.resolve(taskId + "-v" + version + ".json.gz");
-        if (!Files.isRegularFile(file)) {
-            return new ArrayList<>();
+        return loadPlacements(taskId,version,"");
+    }
+
+    public List<Placement> loadPlacements(String taskId, int version, String expectedHash) {
+        if (version == 0) return List.of();
+        Path file = archive(taskId, version);
+        List<Placement> placements = AtomicFiles.read(file, new TypeToken<List<Placement>>() {}.getType(),expectedHash);
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        for (Placement p : placements) {
+            if (p == null || p.block == null || p.block.isBlank() || !seen.add(p.key())) {
+                throw new IllegalStateException("方块图损坏或坐标重复 " + file.getFileName());
+            }
         }
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                new GZIPInputStream(Files.newInputStream(file)), StandardCharsets.UTF_8))) {
-            List<Placement> result = Json.GSON.fromJson(reader, new TypeToken<List<Placement>>() {}.getType());
-            return result == null ? new ArrayList<>() : result;
-        } catch (Exception e) {
-            BuilderMod.LOGGER.warn("[建造] 读取方块图失败：{}", e.getMessage());
-            return new ArrayList<>();
-        }
+        return placements;
     }
 
     public String loadSelections() {
         try {
             return Files.isRegularFile(selectionFile) ? Files.readString(selectionFile, StandardCharsets.UTF_8) : "{}";
         } catch (IOException e) {
-            return "{}";
+            throw new UncheckedIOException("无法读取玩家选区", e);
         }
     }
 
     public void saveSelections(String json) {
-        writeJson(selectionFile, json);
-    }
-
-    private void writeJson(Path target, String json) {
-        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-        try {
-            Files.createDirectories(target.getParent());
-            Files.writeString(tmp, json, StandardCharsets.UTF_8);
-            try {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException e) {
-            BuilderMod.LOGGER.error("[建造] 写入 {} 失败", target, e);
-        }
+        AtomicFiles.text(selectionFile, json);
     }
 }

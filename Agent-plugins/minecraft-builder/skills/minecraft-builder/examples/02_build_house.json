@@ -1,102 +1,22 @@
 [
-  {
-    "jsonrpc": "2.0",
-    "id": 10,
-    "method": "tools/call",
-    "params": { "name": "get_context", "arguments": {} }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 11,
-    "method": "tools/call",
-    "params": { "name": "list_materials", "arguments": { "query": "石砖", "limit": 20 } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 12,
-    "method": "tools/call",
-    "params": { "name": "read_state", "arguments": { "detail": "summary" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 13,
-    "method": "tools/call",
-    "params": {
-      "name": "draw_shape",
-      "arguments": {
-        "region": [0, 64, 0, 15, 64, 15],
-        "block": "minecraft:stone_bricks",
-        "where": "1"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 14,
-    "method": "tools/call",
-    "params": {
-      "name": "draw_shape",
-      "arguments": {
-        "region": [0, 65, 0, 15, 71, 15],
-        "block": "minecraft:stone_bricks",
-        "where": "abs(x-cx)>=rx-0.5 || abs(z-cz)>=rz-0.5",
-        "mode": "add"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 15,
-    "method": "tools/call",
-    "params": {
-      "name": "remove_blocks",
-      "arguments": { "region": [6, 65, 0, 8, 67, 0], "where": "1" }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 16,
-    "method": "tools/call",
-    "params": {
-      "name": "draw_shape",
-      "arguments": {
-        "region": [0, 72, 0, 15, 76, 15],
-        "block": "minecraft:spruce_planks",
-        "where": "y<=y1-abs(x-cx)/rx*(y1-y0) && y>=y1-abs(x-cx)/rx*(y1-y0)-0.6"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 17,
-    "method": "tools/call",
-    "params": {
-      "name": "read_state",
-      "arguments": { "detail": "region", "region": [5, 64, 0, 9, 68, 1] }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 18,
-    "method": "tools/call",
-    "params": {
-      "name": "capture",
-      "arguments": {
-        "cameras": [
-          { "name": "正面", "x": 7.5, "y": 68, "z": -8, "lookAt": [7.5, 68, 7.5], "fov": 80 },
-          { "name": "大厅朝东", "x": 7.5, "y": 66.5, "z": 7.5, "lookAt": [15, 66.5, 7.5], "fov": 95 }
-        ],
-        "reason": "核对墙体、屋顶比例与室内层高"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 19,
-    "method": "tools/call",
-    "params": {
-      "name": "submit_build",
-      "arguments": { "summary": "石砖小屋，山墙屋顶，一楼大厅带门窗，门洞朝南" }
-    }
-  }
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{}},"id":1},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"create_region","arguments":{"name":"house","bounds":[0,63,0,11,74,11],"focus":true}},"id":2},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_regions","arguments":{}},"id":3},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"set_project_plan","arguments":{"projectId":"PROJECT","regions":[{"taskId":"TASK","regionId":"ROOM","version":0}],"expectedPlanId":""}},"id":4},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{}},"id":5},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_forbidden_zones","arguments":{}},"id":6},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"ground_columns","arguments":{"region":[0,63,0,11,74,11],"step":1}},"id":7},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_world","arguments":{"region":[0,63,0,11,74,11],"includeState":true,"includeAir":true}},"id":8},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"build_component","arguments":{"type":"room","footprint":[2,2,8,8],"floorY":64,"h":4,"doorSide":"south","doorWidth":1}},"id":9},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"place_blocks","arguments":{"blocks":[[5,64,9,"stone_brick_stairs","facing=north"]]}},"id":10},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"validate_build","arguments":{"detail":"summary"}},"id":11},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"check_access","arguments":{"mode":"draft","start":[5,64,10],"targets":[[5,65,5]],"jump":false}},"id":12},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"capture","arguments":{"mode":"world","view":"around"}},"id":13},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"submit_build","arguments":{"expectedRevision":2,"expectedVersion":0,"summary":"First build"}},"id":14},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_build_status","arguments":{"commitId":"COMMIT"}},"id":15},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"reconcile","arguments":{"regionId":"ROOM","version":1}},"id":16},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_world","arguments":{"region":[0,63,0,11,74,11],"includeState":true,"includeAir":true}},"id":17},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"update_region","arguments":{"id":"ROOM","status":"DONE","progress":100}},"id":18},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"review_build","arguments":{"projectId":"PROJECT","planId":"PLAN"}},"id":19},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"check_access","arguments":{"mode":"world","start":[5,64,10],"targets":[[5,65,5]],"jump":false}},"id":20}
 ]

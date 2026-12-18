@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Minecraft 建造",
-    "description": "提供 minecraft-builder 技能，并连接正在运行的 Minecraft 客户端的本地 MCP 服务，让 Agent 在游戏内检测地形、绘制形状、校验、预览并提交建造。玩家需手持外部建造手杖，submit_build 之后方块才写进世界。支持多 Agent 并行：≥2 个 Agent 时必须划分子区域，建完由主 Agent review_build 验收邻区衔接、错位与质量。"
+    "description": "提供 minecraft-builder 技能和本机 MCP 连接。持杖直接施工，或在玩家已选项目中注册代理、认领分区。可勘测地形、预览草稿、按事务查询写入，验收分区接口、方块属性与往返通路。"
   }
 }

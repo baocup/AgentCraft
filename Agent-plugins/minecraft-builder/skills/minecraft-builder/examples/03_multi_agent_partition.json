@@ -1,255 +1,44 @@
 [
-  {
-    "jsonrpc": "2.0",
-    "id": 100,
-    "method": "tools/call",
-    "params": { "name": "agent_register", "arguments": { "name": "总协调" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 101,
-    "method": "tools/call",
-    "params": {
-      "name": "claim_bounds",
-      "arguments": { "agentId": "<main>", "bounds": [0, 64, 0, 63, 96, 31], "wait": true }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 102,
-    "method": "tools/call",
-    "params": { "name": "survey_terrain", "arguments": { "agentId": "<main>", "root": true } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 103,
-    "method": "tools/call",
-    "params": {
-      "name": "create_region",
-      "arguments": {
-        "agentId": "<main>",
-        "name": "西翼",
-        "description": "x 0..31，与东翼在 x=31/32 结构缝对齐，楼板标高 y=64",
-        "bounds": [0, 64, 0, 31, 96, 31],
-        "focus": false
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 104,
-    "method": "tools/call",
-    "params": {
-      "name": "create_region",
-      "arguments": {
-        "agentId": "<main>",
-        "name": "东翼",
-        "description": "x 32..63，与西翼共享 x=31/32 接缝，楼板标高 y=64",
-        "bounds": [32, 64, 0, 63, 96, 31],
-        "focus": false
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 105,
-    "method": "tools/call",
-    "params": { "name": "release_claim", "arguments": { "agentId": "<main>" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 110,
-    "method": "tools/call",
-    "params": { "name": "agent_register", "arguments": { "name": "西翼组" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 111,
-    "method": "tools/call",
-    "params": {
-      "name": "claim_bounds",
-      "arguments": { "agentId": "<A>", "bounds": [0, 64, 0, 31, 96, 31], "wait": true }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 112,
-    "method": "tools/call",
-    "params": {
-      "name": "create_region",
-      "arguments": {
-        "agentId": "<A>",
-        "name": "西翼主体",
-        "description": "claim_bounds 已自动在总根区下建一级子区(西翼范围)并聚焦；这里在其下再划二级子区(主体 y≤80)，最多嵌套2层",
-        "bounds": [0, 64, 0, 31, 80, 31],
-        "focus": true
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 113,
-    "method": "tools/call",
-    "params": {
-      "name": "draw_shape",
-      "arguments": {
-        "agentId": "<A>",
-        "region": [0, 64, 0, 31, 64, 31],
-        "block": "minecraft:stone_bricks",
-        "where": "1"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 114,
-    "method": "tools/call",
-    "params": {
-      "name": "draw_shape",
-      "arguments": {
-        "agentId": "<A>",
-        "region": [0, 65, 0, 31, 72, 31],
-        "block": "minecraft:stone_bricks",
-        "where": "abs(x-cx)>=rx-0.5 || abs(z-cz)>=rz-0.5",
-        "mode": "add"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 115,
-    "method": "tools/call",
-    "params": { "name": "validate_build", "arguments": { "agentId": "<A>", "maxComponents": 1 } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 116,
-    "method": "tools/call",
-    "params": {
-      "name": "submit_build",
-      "arguments": { "agentId": "<A>", "summary": "西翼：石砖楼板 y=64 + 外墙 y=65..72" }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 117,
-    "method": "tools/call",
-    "params": { "name": "get_build_status", "arguments": { "agentId": "<A>" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 118,
-    "method": "tools/call",
-    "params": {
-      "name": "update_region",
-      "arguments": { "agentId": "<A>", "id": "<西翼主体 regionId>", "status": "DONE", "progress": 100 }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 119,
-    "method": "tools/call",
-    "params": { "name": "agent_heartbeat", "arguments": { "agentId": "<A>" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 120,
-    "method": "tools/call",
-    "params": { "name": "agent_register", "arguments": { "name": "东翼组" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 121,
-    "method": "tools/call",
-    "params": {
-      "name": "claim_bounds",
-      "arguments": { "agentId": "<B>", "bounds": [32, 64, 0, 63, 96, 31], "wait": true }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 122,
-    "method": "tools/call",
-    "params": {
-      "name": "create_region",
-      "arguments": {
-        "agentId": "<B>",
-        "name": "东翼主体",
-        "description": "claim_bounds 已自动建一级子区(东翼范围)；这里在其下再划二级子区(主体 y≤80)，与西翼标高一致",
-        "bounds": [32, 64, 0, 63, 80, 31],
-        "focus": true
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 123,
-    "method": "tools/call",
-    "params": {
-      "name": "draw_shape",
-      "arguments": {
-        "agentId": "<B>",
-        "region": [32, 64, 0, 63, 72, 31],
-        "block": "minecraft:stone_bricks",
-        "where": "y==64 || abs(x-cx)>=rx-0.5 || abs(z-cz)>=rz-0.5"
-      }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 124,
-    "method": "tools/call",
-    "params": {
-      "name": "submit_build",
-      "arguments": { "agentId": "<B>", "summary": "东翼：楼板 y=64 + 外墙 y=65..72，与西翼标高一致" }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 125,
-    "method": "tools/call",
-    "params": {
-      "name": "update_region",
-      "arguments": { "agentId": "<B>", "id": "<东翼主体 regionId>", "status": "DONE", "progress": 100 }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 130,
-    "method": "tools/call",
-    "params": { "name": "list_claims", "arguments": {} }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 131,
-    "method": "tools/call",
-    "params": { "name": "review_build", "arguments": { "agentId": "<main>", "gap": 1 } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 132,
-    "method": "tools/call",
-    "params": {
-      "name": "capture",
-      "arguments": { "agentId": "<main>", "mode": "world", "view": "around", "reason": "验收通过后复核整体外观与西翼/东翼接缝过渡" }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 140,
-    "method": "tools/call",
-    "params": { "name": "release_claim", "arguments": { "agentId": "<A>" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 141,
-    "method": "tools/call",
-    "params": { "name": "release_claim", "arguments": { "agentId": "<B>" } }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 142,
-    "method": "tools/call",
-    "params": { "name": "agent_leave", "arguments": { "agentId": "<main>" } }
-  }
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"agent_register","arguments":{"name":"bridge-A"}},"id":1},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{"agentId":"A"}},"id":2},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_forbidden_zones","arguments":{"agentId":"A"}},"id":3},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"claim_bounds","arguments":{"agentId":"A","bounds":[0,63,0,5,72,6],"wait":false}},"id":4},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"agent_register","arguments":{"name":"bridge-B"}},"id":5},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{"agentId":"B"}},"id":6},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_forbidden_zones","arguments":{"agentId":"B"}},"id":7},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"claim_bounds","arguments":{"agentId":"B","bounds":[6,63,0,11,72,6],"wait":false}},"id":8},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_regions","arguments":{"agentId":"A"}},"id":9},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"set_project_plan","arguments":{"agentId":"A","projectId":"PROJECT","regions":[{"taskId":"TASKA","regionId":"AREAA","version":1},{"taskId":"TASKB","regionId":"AREAB","version":1}],"interfaces":[{"fromRegion":"AREAA","toRegion":"AREAB","from":[5,65,3],"to":[6,65,3],"maxStep":0}],"expectedPlanId":""}},"id":10},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{"agentId":"A"}},"id":11},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_forbidden_zones","arguments":{"agentId":"A"}},"id":12},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"ground_columns","arguments":{"agentId":"A","region":[0,63,0,5,72,6],"step":1}},"id":13},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_world","arguments":{"agentId":"A","region":[0,63,0,5,72,6],"includeState":true,"includeAir":true}},"id":14},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"place_blocks","arguments":{"agentId":"A","blocks":[[0,64,3,"stone_bricks"],[1,64,3,"stone_bricks"],[2,64,3,"stone_bricks"],[3,64,3,"stone_bricks"],[4,64,3,"stone_bricks"],[5,64,3,"stone_bricks"]]}},"id":15},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"validate_build","arguments":{"agentId":"A","detail":"summary"}},"id":16},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"check_access","arguments":{"agentId":"A","mode":"draft","start":[0,65,3],"targets":[[5,65,3]]}},"id":17},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"capture","arguments":{"agentId":"A","mode":"world","view":"around"}},"id":18},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"submit_build","arguments":{"agentId":"A","expectedRevision":6,"expectedVersion":0,"summary":"First build"}},"id":19},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_build_status","arguments":{"agentId":"A","commitId":"COMMITA"}},"id":20},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"reconcile","arguments":{"agentId":"A","regionId":"AREAA","version":1}},"id":21},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_world","arguments":{"agentId":"A","region":[0,63,0,5,72,6],"includeState":true,"includeAir":true}},"id":22},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"update_region","arguments":{"agentId":"A","id":"AREAA","status":"DONE","progress":100}},"id":23},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{"agentId":"B"}},"id":24},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_forbidden_zones","arguments":{"agentId":"B"}},"id":25},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"ground_columns","arguments":{"agentId":"B","region":[6,63,0,11,72,6],"step":1}},"id":26},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_world","arguments":{"agentId":"B","region":[6,63,0,11,72,6],"includeState":true,"includeAir":true}},"id":27},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"place_blocks","arguments":{"agentId":"B","blocks":[[6,64,3,"stone_bricks"],[7,64,3,"stone_bricks"],[8,64,3,"stone_bricks"],[9,64,3,"stone_bricks"],[10,64,3,"stone_bricks"],[11,64,3,"stone_bricks"]]}},"id":28},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"validate_build","arguments":{"agentId":"B","detail":"summary"}},"id":29},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"check_access","arguments":{"agentId":"B","mode":"draft","start":[6,65,3],"targets":[[11,65,3]]}},"id":30},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"capture","arguments":{"agentId":"B","mode":"world","view":"around"}},"id":31},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"submit_build","arguments":{"agentId":"B","expectedRevision":6,"expectedVersion":0,"summary":"First build"}},"id":32},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_build_status","arguments":{"agentId":"B","commitId":"COMMITB"}},"id":33},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"reconcile","arguments":{"agentId":"B","regionId":"AREAB","version":1}},"id":34},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_world","arguments":{"agentId":"B","region":[6,63,0,11,72,6],"includeState":true,"includeAir":true}},"id":35},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"update_region","arguments":{"agentId":"B","id":"AREAB","status":"DONE","progress":100}},"id":36},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"release_claim","arguments":{"agentId":"A"}},"id":37},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"release_claim","arguments":{"agentId":"B"}},"id":38},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"review_build","arguments":{"agentId":"A","projectId":"PROJECT","planId":"PLAN"}},"id":39},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"check_access","arguments":{"agentId":"A","mode":"world","start":[0,65,3],"targets":[[11,65,3]]}},"id":40},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"agent_leave","arguments":{"agentId":"A"}},"id":41},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"agent_leave","arguments":{"agentId":"B"}},"id":42}
 ]

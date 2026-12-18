@@ -1,0 +1,3054 @@
+{
+  "protocol": "2",
+  "mcpVersion": "2025-06-18",
+  "toolCount": 49,
+  "toolFingerprint": "ef68f8d982a4582edb8abcde393cf532ae61dc395a9edee06131bda0abe78004",
+  "detail": [
+    "summary",
+    "full",
+    "compact"
+  ],
+  "transactions": true,
+  "clientCommitId": true,
+  "planCompareAndSet": true,
+  "worldSaved": "UNKNOWN",
+  "modVersion": "0.1.0-alpha.10",
+  "projectSnapshot": true,
+  "previewIndex": true,
+  "maxRouteTargets": 128,
+  "maxPathPoints": 400000,
+  "tools": [
+    {
+      "name": "read_state",
+      "description": "查看本地草稿、材料和范围，可按 region 取坐标。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "compact",
+              "full",
+              "region"
+            ],
+            "default": "summary"
+          },
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6,
+            "description": "detail=region 时的 [x1,y1,z1,x2,y2,z2] 绝对坐标"
+          },
+          "maxBlocks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200000,
+            "description": "默认取 agentMaxReadBlocks"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_materials",
+      "description": "按关键词或分页查询材料与物理属性。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "关键词，如 木/石/玻璃/门/楼梯/灯/铜/陶瓦；留空给基线候选"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 40
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483547,
+            "default": 0
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "place_blocks",
+      "description": "按绝对坐标四元组或五元组暂存本地方块。检查 rejected 后再提交。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blocks": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 5,
+              "description": "[x,y,z,block] 或 [x,y,z,block,state]",
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 500000
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "set",
+              "add"
+            ],
+            "description": "set 覆盖，add 只填空气；默认 set"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "blocks"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "draw_shape",
+      "description": "在 region 内使用 where 数学谓词或快捷 shape 建模。语法见 get_tool_help。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6,
+            "description": "[x1,y1,z1,x2,y2,z2] 绝对世界整数坐标包围盒"
+          },
+          "block": {
+            "type": "string",
+            "description": "方块 id，如 minecraft:stone_bricks"
+          },
+          "where": {
+            "type": "string",
+            "description": "任意数学谓词表达式；给了它就用它决定哪些格子被填充"
+          },
+          "shape": {
+            "type": "string",
+            "enum": [
+              "box",
+              "prism",
+              "rect",
+              "plane",
+              "hollow_box",
+              "frame",
+              "rounded_box",
+              "cross",
+              "sphere",
+              "ellipsoid",
+              "oval",
+              "circle",
+              "disc",
+              "ellipse",
+              "cylinder",
+              "column",
+              "tube",
+              "hollow_cylinder",
+              "ring",
+              "annulus",
+              "cone",
+              "truncated_cone",
+              "pyramid",
+              "triangle",
+              "octahedron",
+              "torus",
+              "arc",
+              "spiral",
+              "helix",
+              "wave",
+              "sin_wave",
+              "paraboloid",
+              "hyperboloid",
+              "superellipse",
+              "dome",
+              "vault",
+              "arch",
+              "gable_roof",
+              "hip_roof",
+              "staircase",
+              "stairs",
+              "diagonal",
+              "line",
+              "checker",
+              "lattice",
+              "star",
+              "noise",
+              "shell",
+              "revolve"
+            ],
+            "description": "可选快捷形状；未知名称会报错，自定义造型请用 where"
+          },
+          "params": {
+            "type": "object",
+            "description": "快捷形状参数；支持 radius、innerRadius、thickness、turns、frequency、amplitude、power，具体由所选 shape 决定"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "set",
+              "add",
+              "erase",
+              "replace"
+            ],
+            "description": "默认 set"
+          },
+          "replaceBlock": {
+            "type": "string",
+            "description": "mode=replace 时只替换这个方块 id"
+          },
+          "shell": {
+            "type": "boolean",
+            "description": "只保留外表面，默认 false"
+          },
+          "vars": {
+            "type": "object",
+            "description": "let 绑定：变量名 -> 数字或表达式，如 {\"H\":\"-52+grid(x,9)*3\"}；在 where 里直接引用 H，避免同一公式在墙/屋顶/窗里抄三遍"
+          },
+          "clone": {
+            "type": "object",
+            "properties": {
+              "offset": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "每份的 [dx,dy,dz]"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64,
+                "description": "总份数，含原形"
+              }
+            },
+            "required": [
+              "offset"
+            ],
+            "description": "按偏移阵列；变换后仍受单次体素预算约束"
+          },
+          "mirror": {
+            "type": "object",
+            "properties": {
+              "axis": {
+                "type": "string",
+                "enum": [
+                  "x",
+                  "y",
+                  "z"
+                ]
+              },
+              "at": {
+                "type": "number",
+                "description": "镜像平面坐标；省略时使用 region 中心"
+              }
+            },
+            "required": [
+              "axis"
+            ],
+            "description": "沿指定轴镜像一份；副本必须位于当前建造区内，可与 clone 叠加"
+          },
+          "state": {
+            "type": "string",
+            "description": "可选 BlockState 属性串"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "region",
+          "block"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "remove_blocks",
+      "description": "删除本地体素，scope=world 时读取实际方块并提交清除。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "session",
+              "world"
+            ],
+            "description": "session=只删本地（默认）；world=清除真实世界方块并自动提交"
+          },
+          "blocks": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "integer"
+              }
+            },
+            "description": "[x,y,z] 绝对坐标列表"
+          },
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "where": {
+            "type": "string",
+            "description": "谓词，只删满足条件的格子"
+          },
+          "shape": {
+            "type": "string",
+            "description": "有效快捷形状名，配合 params 使用；未知名称会报错"
+          },
+          "params": {
+            "type": "object",
+            "description": "快捷形状参数"
+          },
+          "block": {
+            "type": "string",
+            "description": "只删这个方块 id；单独用可清掉该类型的所有格子"
+          },
+          "blockIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "一次删多种方块 id"
+          },
+          "all": {
+            "type": "boolean",
+            "description": "确要清空整个 region 时显式设为 true，默认 false"
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "scope=world + all=true 时必须再传 true 才执行"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "capture",
+      "description": "按指定机位渲染预览。mode=world 叠加地形，返回图片路径和覆盖信息。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "session",
+              "world"
+            ],
+            "description": "session=只渲染本次建造方块（占位背景）；world=合并真实地形渲染，默认 session"
+          },
+          "margin": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64,
+            "default": 12
+          },
+          "terrainBudget": {
+            "type": "integer",
+            "minimum": 10000,
+            "maximum": 300000,
+            "default": 150000
+          },
+          "cameras": {
+            "type": "array",
+            "description": "自定义机位数组，可一次拍多台；坐标是绝对世界坐标，允许小数",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "机位名，会写在照片元数据与回执里"
+                },
+                "x": {
+                  "type": "number",
+                  "description": "绝对世界坐标 X"
+                },
+                "y": {
+                  "type": "number",
+                  "description": "绝对世界坐标 Y"
+                },
+                "z": {
+                  "type": "number",
+                  "description": "绝对世界坐标 Z"
+                },
+                "lookAt": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "description": "[tx,ty,tz] 绝对坐标目标点；给了它就自动算 yaw/pitch"
+                },
+                "yaw": {
+                  "type": "number",
+                  "description": "度，0 朝 +Z、90 朝 -X"
+                },
+                "pitch": {
+                  "type": "number",
+                  "description": "度，正值朝下"
+                },
+                "fov": {
+                  "type": "number",
+                  "minimum": 20,
+                  "maximum": 110,
+                  "default": 70,
+                  "description": "垂直视场角"
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "这台相机想核对什么"
+                },
+                "orthographic": {
+                  "type": "boolean"
+                },
+                "orthoWidth": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "z"
+              ]
+            }
+          },
+          "view": {
+            "type": "string",
+            "enum": [
+              "around",
+              "top",
+              "eye",
+              "all",
+              "none",
+              "plan"
+            ],
+            "description": "不填 cameras 时的预设机位；plan = 正投影俯视（街区位置不会透视发散），top 也默认正交"
+          },
+          "orthographic": {
+            "type": "boolean",
+            "description": "正交投影；默认透视。俯视 200×200 这类大范围时建议 true"
+          },
+          "orthoWidth": {
+            "type": "number",
+            "description": "正交时整幅画面覆盖的世界格数（垂直方向），留空按建筑大小自动推断"
+          },
+          "groundGrid": {
+            "type": "boolean",
+            "description": "仅 session 可用，world 始终禁用"
+          },
+          "maxCameras": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "description": "受 visionMaxImages 限制"
+          },
+          "reason": {
+            "type": "string",
+            "description": "这次拍照的整体目的"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "includeDraft": {
+            "type": "boolean",
+            "default": true,
+            "description": "world 模式设为 false 时仅显示当前世界，便于核实落地结果"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "agent_register",
+      "description": "注册并绑定服务器确认的玩家项目，后续携带 agentId 并先 claim_bounds。并发上限见 get_capabilities。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Agent 名字，便于日志与 list_agents 区分"
+          },
+          "taskId": {
+            "type": "string",
+            "description": "可选：独占复用已有任务；留空则新建专属任务"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "agent_heartbeat",
+      "description": "Agent 心跳：刷新活跃时间，并在已认领时顺带续租（等价 renew_claim）。按 leaseSeconds 提前续租。无在途事务时过期释放，排队者可晋升。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "leaseSeconds": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 86400,
+            "description": "默认取服务器配置"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "agentId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "agent_leave",
+      "description": "注销 Agent：释放它的全部认领并晋升排队者，清掉本地会话。已提交到世界的方块保留，接手的 Agent 用 resume 载入继续建。还有未提交改动时会被拒绝，确要放弃传 force=true。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "true=放弃未提交改动强行注销"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "agentId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_agents",
+      "description": "列出全部在线 Agent：agentId / 名字 / taskId / claimId / 空闲秒数 / 本地格数 / 是否有未提交改动。用于多 Agent 协作时查看谁在建哪块、谁还占着空间。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "claim_bounds",
+      "description": "认领根区内的施工范围并聚焦一级子区。仅 ACTIVE 可写，记得续租。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "bounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6,
+            "description": "绝对坐标 [x1,y1,z1,x2,y2,z2]"
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "true=空间被占时排队而不是直接失败"
+          },
+          "leaseSeconds": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 86400,
+            "description": "默认取服务器配置"
+          },
+          "preserveFocus": {
+            "type": "boolean",
+            "default": false
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "agentId",
+          "bounds"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "renew_claim",
+      "description": "续租认领（心跳）。返回 state / queuePosition / leaseSecondsLeft；排队中的认领同样要续租，否则会被判死释放。认领已被回收时报错，需重新 claim_bounds。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "claimId": {
+            "type": "string",
+            "description": "可选，默认本任务的认领"
+          },
+          "leaseSeconds": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 86400,
+            "description": "默认取服务器配置"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "agentId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "release_claim",
+      "description": "释放认领，把空间让给排队者（立即晋升）。已提交的方块留在世界里；建完一个区域务必释放，否则别的 Agent 只能一直排队。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "claimId": {
+            "type": "string",
+            "description": "可选，默认本任务的认领"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "agentId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_claims",
+      "description": "列出全部认领与排队情况：claimId / agentId / taskId / bounds / state(ACTIVE|WAITING) / queuePosition / 租约剩余秒数。用于判断空间是否空闲、前面排了几个人。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "可选，仅用于路由到某个任务"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_context",
+      "description": "读取当前身份、世界、项目、选区、版本和草稿状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "可选：指定要读取的 Agent 任务"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_regions",
+      "description": "列出根建造区与所有递归细分区（名称、描述、parentId、状态、进度、边界），并返回 activeRegionId。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "create_region",
+      "description": "在父区域内创建细分区；bounds 必须完整位于父区域。默认聚焦新区域，后续建模只载入它。嵌套最多 2 层：根区→一级子区（L1）→二级子区（L2），二级子区不能再创建子区（会被拒绝）。claim_bounds 已自动建好一级子区，通常只需在其下再划二级子区。focus=true 会切换聚焦并卸载旧区本地会话：有未提交增量时会被拒绝，先提交并按 commitId 确认终态再建下一区；只想登记区域不切聚焦就传 focus=false。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "parentId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "focus": {
+            "type": "boolean"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "true=先保存当前草稿再切换，切回可恢复。在途事务仍不能切换"
+          },
+          "bounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "name",
+          "bounds"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "update_region",
+      "description": "更新区域名称、描述、PLANNED/IN_PROGRESS/DONE 状态、0..100 进度；也可调整非根区域 bounds。根区（root）玩家专属：agent 不能修改根区的任何字段，只能改一级/二级子区。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PLANNED",
+              "IN_PROGRESS",
+              "DONE"
+            ]
+          },
+          "progress": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "default": 0
+          },
+          "bounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "focus_region",
+      "description": "聚焦一个区域并建立独立局部体素会话；不会加载整个根工程。可直接从 A 区切到 B 区，不必先退出。退出聚焦回根建造区：传 id=\"root\" 或 root=true。切换会卸载旧区的本地会话：有未提交增量时会被拒绝，正确顺序是submit_build 落盘 → get_build_status 等到 done → update_region 标 DONE/100 → 再切下一区；需保留未提交草稿并切换可传 force=true。回执带 previousRegionId 与 commitBusy 提示。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "目标区域 id；root 表示退出聚焦回根建造区"
+          },
+          "root": {
+            "type": "boolean",
+            "description": "true 等价于 id=root"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "true=先保存当前草稿再切换，切回可恢复。在途事务仍不能切换"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "delete_region",
+      "description": "删除一个非根区域及其全部后代；不会删除已经放入世界的方块。若删的是当前聚焦区或其祖先，聚焦会回退到父级并卸载本地会话：有未提交增量时会被拒绝，先 submit_build 或 clear_local(force=true) 明确放弃。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "兼容参数，不绕过草稿保护"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_forbidden_zones",
+      "description": "列出所有独立禁建区；禁建区可以超出根建造区。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "create_forbidden",
+      "description": "创建独立禁建区。建模时过滤，服务端实际放置时再次强制拦截。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "bounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "bounds"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "delete_forbidden",
+      "description": "按 id 删除禁建区。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "validate_build",
+      "description": "提交前确定性校验局部体素：区域/禁建区、预期包围盒、X/Z 镜像对称、连通分量与孤立方块；建筑学校验额外查悬空（floatingBlocks + floatingSamples 给出可修坐标）；度量层返回 development（土地开发率 developmentRate/regionDevelopmentRate + 构件完整度 componentCounts/hasWall/hasRoof/hasFloor），取代裸覆盖率。发现错位、悬空或方向问题时先按可修坐标修正，不要直接提交。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "expectedBounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "symmetry": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "X",
+              "Z",
+              "BOTH"
+            ]
+          },
+          "maxComponents": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "省略时不限制"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "request_bounds",
+      "description": "带 agentId 时等价于 claim_bounds：在玩家总根区下认领一块空间并自动建一级子区聚焦（根区玩家专属、agent 不能改）。不带 agentId 是玩家单人手杖链路：设定手杖根建造范围（绝对世界坐标），写回物品并刷新选区，成功返回 approved=true 与生效 bounds；status=pending 说明还没同步完，稍后用 get_context 复查。agent 要施工请用 claim_bounds 认领总根区内的一级子区，不要试图改根区。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "bounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "[x1,y1,z1,x2,y2,z2] 六个绝对坐标",
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "reason": {
+            "type": "string",
+            "description": "为什么需要这个范围，仅写进日志"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "bounds"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "survey_terrain",
+      "description": "按范围勘测地表、坡度和风险。显式 step 优先，预算调粗见 actualStep。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "regionId": {
+            "type": "string"
+          },
+          "root": {
+            "type": "boolean"
+          },
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "可选绝对坐标子范围 [x1,y1,z1,x2,y2,z2]，必须位于根区内",
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "step": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "default": 0
+          },
+          "maxGrid": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 512,
+            "default": 48
+          },
+          "tolerance": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16,
+            "default": 1
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          },
+          "scanBudget": {
+            "type": "integer",
+            "minimum": 4096,
+            "maximum": 8388608,
+            "default": 262144
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "fixedStep": {
+            "type": "boolean",
+            "default": false
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "read_world",
+      "description": "分页读取真实世界。hasMore 时续传 nextCursor，可选完整状态和空气。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "可选绝对坐标子范围 [x1,y1,z1,x2,y2,z2]",
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "regionId": {
+            "type": "string"
+          },
+          "root": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "integer"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8192,
+            "default": 4096
+          },
+          "scanBudget": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 131072,
+            "default": 32768
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "includeState": {
+            "type": "boolean",
+            "default": false
+          },
+          "includeAir": {
+            "type": "boolean",
+            "default": false
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_build_status",
+      "description": "按 commitId 取本次状态。done、版本、归档和待写量必须同时符合预期。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "commitId": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "resume",
+      "description": "自动分页验证当前区域后整体装入。默认 archive，world 全高度扫描，auto 只在无归档时扫描。旧版本只读。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "regionId": {
+            "type": "string",
+            "description": "要恢复的区域 id，默认当前聚焦区"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8192,
+            "default": 4096
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "maxBlocks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4000000,
+            "default": 400000
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "archive",
+              "world",
+              "auto"
+            ],
+            "default": "archive"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_versions",
+      "description": "列出该任务所有可回滚的归档版本与当前版本，回滚前先用它确认版本号。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "revert",
+      "description": "预演当前区域的双向差量，核查无冲突后带 confirm 与 previewHash 执行。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "目标版本号，留空为上一版"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "regionId": {
+            "type": "string"
+          },
+          "confirm": {
+            "type": "boolean",
+            "default": false
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "submit_build",
+      "description": "冻结当前差量并分片发送，按返回的 commitId 查询终态。未确认前保留基线。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "force": {
+            "type": "boolean",
+            "description": "兼容参数，不绕过权限、在途事务或容量限制"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "commitId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "description": "可预分配 UUID，回包丢失后仍可按编号查询"
+          },
+          "expectedDeltaHash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "按 y,x,z 排序的草稿差量 SHA-256"
+          },
+          "expectedWorldHash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "按 y,x,z 排序的前镜像 SHA-256"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "submit_admission",
+      "description": "预检实际差量，超过容量须拆批，BUSY 按 retryAfterMs 等待。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestedBlocks": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "review_build",
+      "description": "核查已登记的项目清单、版本、区域完成状态与双向接口。仅 PASS 完整通过。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scanBudget": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000000,
+            "default": 400000
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "planId": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "build_component",
+      "description": "按绝对坐标生成构件。楼梯用 from/to，墙用 path，拱用 center=[x,y,z]，塔用 center=[x,z]。示例见 get_tool_help。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "wall",
+              "roof",
+              "stair",
+              "terrace",
+              "tower",
+              "arch",
+              "room",
+              "floor"
+            ]
+          },
+          "block": {
+            "type": "string",
+            "description": "主材方块 id"
+          },
+          "palette": {
+            "type": "object",
+            "description": "分配色；支持 wall/roof/roofTrim/floor/trim/foundation/glass/door/stair/fence/light -> 方块 id",
+            "properties": {
+              "wall": {
+                "type": "string"
+              },
+              "roof": {
+                "type": "string"
+              },
+              "roofTrim": {
+                "type": "string"
+              },
+              "floor": {
+                "type": "string"
+              },
+              "trim": {
+                "type": "string"
+              },
+              "foundation": {
+                "type": "string"
+              },
+              "glass": {
+                "type": "string"
+              },
+              "door": {
+                "type": "string"
+              },
+              "stair": {
+                "type": "string"
+              },
+              "fence": {
+                "type": "string"
+              },
+              "light": {
+                "type": "string"
+              }
+            }
+          },
+          "footprint": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 4,
+            "maxItems": 4,
+            "description": "[x1,z1,x2,z2] 占地范围"
+          },
+          "center": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 2,
+                "maxItems": 3
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  },
+                  "z": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "z"
+                ]
+              }
+            ]
+          },
+          "radius": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 512
+          },
+          "path": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "from": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  },
+                  "z": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ]
+              }
+            ]
+          },
+          "to": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer"
+                  },
+                  "y": {
+                    "type": "integer"
+                  },
+                  "z": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ]
+              }
+            ]
+          },
+          "h": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 4096
+          },
+          "thick": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "floorY": {
+            "type": "integer",
+            "description": "room 地板绝对 Y；省略时贴合地形最高列"
+          },
+          "ceiling": {
+            "type": "boolean",
+            "description": "room 是否封闭天花，默认 true"
+          },
+          "windows": {
+            "type": "boolean",
+            "description": "room 是否按间隔生成对称窗户，默认 true"
+          },
+          "windowEvery": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "窗户间隔，默认 3"
+          },
+          "windowHeight": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "窗户高度，默认 1",
+            "maximum": 4096
+          },
+          "doorSide": {
+            "type": "string",
+            "enum": [
+              "north",
+              "south",
+              "east",
+              "west"
+            ],
+            "description": "门所在外墙，默认 south"
+          },
+          "doorWidth": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "门洞宽度；默认 2，会生成完整双扇门",
+            "maximum": 4096
+          },
+          "doorHeight": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 2,
+            "description": "原版门固定为 2 格高"
+          },
+          "style": {
+            "type": "string",
+            "enum": [
+              "gable",
+              "hip",
+              "flat",
+              "cone",
+              "dome"
+            ],
+            "description": "屋顶样式，默认 gable"
+          },
+          "pitch": {
+            "type": "number",
+            "minimum": 0.25,
+            "maximum": 3,
+            "default": 1
+          },
+          "overhang": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096
+          },
+          "wallTop": {
+            "type": "integer"
+          },
+          "gableClosed": {
+            "type": "boolean",
+            "description": "style=gable 时是否补齐两端山墙，默认 true"
+          },
+          "closed": {
+            "type": "boolean"
+          },
+          "parapet": {
+            "type": "boolean"
+          },
+          "walkway": {
+            "type": "boolean"
+          },
+          "base": {
+            "type": "string",
+            "enum": [
+              "terrain",
+              "level"
+            ]
+          },
+          "level": {
+            "type": "integer"
+          },
+          "maxStep": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "gates": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "gateWidth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "gateHeight": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 4096
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "span": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "rise": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "straight",
+              "switchback",
+              "spiral",
+              "round",
+              "square",
+              "gable",
+              "hip",
+              "flat",
+              "cone",
+              "dome"
+            ]
+          },
+          "solidUnder": {
+            "type": "boolean"
+          },
+          "stepsPerTurn": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 512,
+            "description": "螺旋梯每圈为 8×radius"
+          },
+          "cx": {
+            "type": "integer"
+          },
+          "cz": {
+            "type": "integer"
+          },
+          "steps": {
+            "type": "integer"
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "reverse": {
+            "type": "boolean"
+          },
+          "floors": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096
+          },
+          "floorEvery": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 4096
+          },
+          "hollow": {
+            "type": "boolean"
+          },
+          "baseY": {
+            "type": "integer"
+          },
+          "top": {
+            "type": "string",
+            "enum": [
+              "crenel",
+              "cone",
+              "roof"
+            ]
+          },
+          "y": {
+            "type": "integer"
+          },
+          "pier": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "pierHeight": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "axis": {
+            "type": "string",
+            "enum": [
+              "x",
+              "z"
+            ]
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "seed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "thickness": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096,
+            "default": 1
+          },
+          "material": {
+            "type": "string"
+          },
+          "foundation": {
+            "type": "boolean",
+            "default": true
+          },
+          "skirt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "default": 2
+          },
+          "clearAbove": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4096,
+            "default": 12
+          },
+          "rejectOnSteep": {
+            "type": "boolean",
+            "default": true
+          },
+          "earthworkBudget": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 200000
+          },
+          "maxRelief": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 6
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "replay_intents",
+      "description": "用原地形快照整体重放，跨版本须核对并传 expectedVersion。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "ground_columns",
+      "description": "单列精扫地表和基础支撑，不使用未知高度。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "root": {
+            "type": "boolean"
+          },
+          "regionId": {
+            "type": "string"
+          },
+          "step": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "default": 1
+          },
+          "maxColumns": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144,
+            "default": 65536
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "scanBudget": {
+            "type": "integer",
+            "minimum": 4096,
+            "maximum": 8388608,
+            "default": 8388608
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "footprint": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "bounds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "load_world",
+      "description": "显式加载服务端区块，受体积与区块数限制。客户端预览仍受视距影响。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 6,
+            "maxItems": 6,
+            "description": "[x1,y1,z1,x2,y2,z2] 要加载的范围"
+          },
+          "root": {
+            "type": "boolean"
+          },
+          "regionId": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "reconcile",
+      "description": "按区域版本对账方块、属性和显式空气。offset 和 cursor 一同续页。修复仅预演。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "regionId": {
+            "type": "string"
+          },
+          "maxBlocks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000000,
+            "default": 100000
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "sampleLimit": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000,
+            "default": 3
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "repair": {
+            "type": "boolean",
+            "default": false,
+            "description": "仅预演，绝不自动覆盖"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "strict": {
+            "type": "boolean"
+          },
+          "allowNatural": {
+            "type": "boolean"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "clear_local",
+      "description": "只清空当前本地草稿。存在未提交差量须 force=true，未确认事务不能清空。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "default": false
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "get_capabilities",
+      "description": "获取 Mod 协议、工具指纹、当前限额和归档状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_tool_help",
+      "description": "查看一个工具的完整参数与示例。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_request_result",
+      "description": "查询排队超时后已开始执行的请求。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "requestId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_report",
+      "description": "按 detailRef 分页读取同一任务的完整回执。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "detailRef": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "default": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16384,
+            "default": 4096
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "detailRef"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "export_draft",
+      "description": "分页导出本地差量，含删除和被冻结的改动。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "default": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8192,
+            "default": 4096
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "resend_missing",
+      "description": "核对服务端 RECEIVING 清单后仅补传缺失片。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "commitId": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "commitId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "resolve_commit",
+      "description": "处置事务。cancel 仅取消写入前的事务，retry 复核后续写，close_partial 保留现场并终止续写。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "commitId": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "cancel",
+              "retry",
+              "close_partial"
+            ]
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "commitId",
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "set_project_plan",
+      "description": "保存预期区域和必接站位。version 是区域最后确认版本，0 绑定验收时已确认版本。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string"
+          },
+          "independent": {
+            "type": "boolean"
+          },
+          "expectedPlanId": {
+            "type": "string",
+            "description": "list_regions 返回的现有 planId，首次留空。清单已变化时拒绝替换"
+          },
+          "regions": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "taskId": {
+                  "type": "string"
+                },
+                "regionId": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "regionId"
+              ]
+            }
+          },
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fromRegion": {
+                  "type": "string"
+                },
+                "toRegion": {
+                  "type": "string"
+                },
+                "from": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "to": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "maxStep": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": [
+                "fromRegion",
+                "toRegion",
+                "from",
+                "to"
+              ]
+            }
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "projectId",
+          "regions"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "check_access",
+      "description": "按双脚站位检查往返路径或床、箱子、工作台、熔炉交互。默认世界碰撞，可选草稿叠加。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "world"
+            ],
+            "default": "world"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "start": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "integer"
+            }
+          },
+          "targets": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "pos": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 3,
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "stand",
+                        "bed",
+                        "chest",
+                        "crafting_table",
+                        "furnace",
+                        "exempt"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "pos"
+                  ]
+                }
+              ]
+            }
+          },
+          "jump": {
+            "type": "boolean",
+            "default": false
+          },
+          "doors": {
+            "type": "boolean",
+            "default": true
+          },
+          "water": {
+            "type": "boolean",
+            "default": false
+          },
+          "ladders": {
+            "type": "boolean",
+            "default": true
+          },
+          "width": {
+            "type": "number",
+            "minimum": 0.2,
+            "maximum": 1,
+            "default": 0.6
+          },
+          "height": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 2.5,
+            "default": 1.8
+          },
+          "includePaths": {
+            "type": "boolean"
+          },
+          "maxNodes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200000,
+            "default": 50000
+          },
+          "agentId": {
+            "type": "string",
+            "description": "注册模式必填，省略使用手杖"
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "兼容旧调用，detail 优先"
+          },
+          "detail": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "full",
+              "compact"
+            ],
+            "default": "full"
+          }
+        },
+        "required": [
+          "start",
+          "targets"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    }
+  ]
+}

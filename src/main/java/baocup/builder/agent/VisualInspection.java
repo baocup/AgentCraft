@@ -38,6 +38,7 @@ public final class VisualInspection {
     public static final class Batch {
         public final List<BuildMemory.CaptureLine> lines = new ArrayList<>();
         public String localReport = "";
+        public final Map<String, VisualRenderer.Frame> views = new LinkedHashMap<>();
     }
 
     public static Batch capture(String taskId, int version, Bounds bounds,
@@ -67,7 +68,7 @@ public final class VisualInspection {
         Map<Long, Placement> voxels = new LinkedHashMap<>();
         for (Placement placement : placements) {
             placement.normalize();
-            if (!"minecraft:air".equals(placement.block)) {
+            if (!placement.air()) {
                 voxels.put(placement.key(), placement);
             }
         }
@@ -84,12 +85,12 @@ public final class VisualInspection {
                 .append(" 台独立虚拟相机，").append(width).append("×").append(height)
                 .append(" 高清离屏渲染（含方块边缘细节，非玩家截图）\n");
         if (terrainRendered) {
-            report.append("渲染边界：建筑方块 + 真实地形（").append(terrainBlocks)
-                    .append(" 格地表）已合并渲染，可据此判断建筑与周边环境的关系；")
+            report.append("采样范围：建筑方块 + 真实地形（").append(terrainBlocks)
+                    .append(" 格地表），实际命中以每个机位的地形像素数为准。")
                     .append("植被以方块近似、实体 / 光照未渲染。\n");
             if (unloadedColumns > 0) {
                 report.append("注意：有 ").append(unloadedColumns)
-                        .append(" 列因区块未加载缺失地形，画面边缘可能露出占位基准面；可先 load_world 再拍。\n");
+                        .append(" 列因区块未加载缺失地形，该处留空，请在客户端加载后复查。\n");
             }
         } else {
             report.append("渲染边界：画面仅包含本次建造生成的建筑方块；天空渐变与绿色棋盘格草地为占位背景，"
@@ -120,11 +121,13 @@ public final class VisualInspection {
                 line.ts = System.currentTimeMillis();
                 line.materials = topMaterials(frame.materials);
                 batch.lines.add(line);
+                batch.views.put(pose.id, frame);
 
                 int total = Math.max(1, frame.blockPixels + frame.skyPixels);
                 report.append("· ").append(pose.name).append(" [").append(pose.id).append("] ")
-                        .append(pose.describe()).append("\n  建筑覆盖 ")
-                        .append(frame.blockPixels * 100 / total).append("%，画面命中材质 ")
+                        .append(pose.describe()).append("\n  画面覆盖 ")
+                        .append(frame.blockPixels * 100 / total).append("%，地形像素 ").append(frame.terrainPixels)
+                        .append("，画面命中材质 ")
                         .append(line.materials).append("，文件 ").append(file.getFileName()).append('\n');
             } catch (Exception e) {
                 BuilderMod.LOGGER.warn("[建造] 相机 {} 照片写盘失败：{}", pose.id, e.toString());
@@ -142,11 +145,12 @@ public final class VisualInspection {
         if (poses.isEmpty()) {
             return Collections.emptyList();
         }
+        var scene = new VisualRenderer.Scene(voxels, bounds);
         List<Callable<VisualRenderer.Frame>> tasks = new ArrayList<>(poses.size());
         for (CameraPose pose : poses) {
             tasks.add(() -> {
                 try {
-                    return VisualRenderer.render(pose, voxels, bounds, width, height);
+                    return VisualRenderer.render(pose, scene, bounds, width, height);
                 } catch (Exception e) {
                     BuilderMod.LOGGER.warn("[建造] 相机 {} 渲染异常：{}", pose.id, e.toString());
                     return null;

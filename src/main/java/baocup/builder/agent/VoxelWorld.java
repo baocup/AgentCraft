@@ -38,6 +38,8 @@ public final class VoxelWorld {
 
     public static final class WriteResult {
         public int placed;
+        public int unchanged;
+        public int skipped;
         public int removed;
         public final List<Rejection> rejections = new ArrayList<>();
         public int minX = Integer.MAX_VALUE;
@@ -90,7 +92,47 @@ public final class VoxelWorld {
         }
     }
 
-    private final ConcurrentHashMap<Long, Voxel> voxels = new ConcurrentHashMap<>();
+    private volatile ConcurrentHashMap<Long, Voxel> voxels = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
+    private int capacity = Integer.MAX_VALUE;
+
+    public void capacity(int max) { capacity = max; }
+    public void restore(Map<Long, Voxel> snapshot, long savedRevision) {
+        if (!voxels.isEmpty() || snapshot.size() > capacity) throw new IllegalStateException("无法装入草稿");
+        for (var entry : snapshot.entrySet()) {
+            Voxel v = entry.getValue();
+            if (entry.getKey() != key(v.x(), v.y(), v.z())) throw new IllegalArgumentException("草稿坐标不符");
+        }
+        voxels.putAll(snapshot);
+        revision.set(savedRevision);
+    }
+
+    public long revision() { return revision.get(); }
+    public Map<Long, Voxel> snapshot() { return Map.copyOf(voxels); }
+
+    /** 构件在隔离副本上运行。失败和超预算不发布，覆盖后内容相同也不增加修订。 */
+    public synchronized JsonObject stage(java.util.function.Function<VoxelWorld, JsonObject> action) {
+        VoxelWorld work = new VoxelWorld(selection, minY, maxY, forbiddenZones);
+        work.capacity(capacity);
+        work.voxels.putAll(voxels);
+        work.revision.set(revision());
+        JsonObject result = action.apply(work);
+        if (result.has("error")) {
+            result.addProperty("applied",false);
+            result.addProperty("placed",0);
+            result.addProperty("removed",0);
+        } else if (!voxels.equals(work.voxels)) {
+            voxels = work.voxels;
+            revision.incrementAndGet();
+        } else {
+            result.addProperty("placed",0);
+            result.addProperty("removed",0);
+            result.addProperty("changed",0);
+        }
+        result.addProperty("localBlocks",realSize());
+        return result;
+    }
+
     private final Bounds selection;
     private final int minY;
     private final int maxY;
@@ -126,13 +168,15 @@ public final class VoxelWorld {
     }
 
     /** 清空整个局部体素表（先提交再清空）：不影响服务端世界与已提交版本。 */
-    public void clear() {
+    public synchronized void clear() {
+        if (!voxels.isEmpty()) revision.incrementAndGet();
         voxels.clear();
     }
 
     /** 空气体素只是「删除墓碑」，不是真实方块；统计与展示一律排除。 */
     public static boolean isAir(Voxel v) {
-        return v != null && ("minecraft:air".equals(v.block()) || "air".equals(v.block()));
+        return v != null && ("minecraft:air".equals(v.block()) || "air".equals(v.block())
+                || "minecraft:cave_air".equals(v.block()) || "minecraft:void_air".equals(v.block()));
     }
 
     public int realSize() {
@@ -154,7 +198,7 @@ public final class VoxelWorld {
     }
 
     /** 基础 id 校验；状态串留给 BlockIndex.toState 过滤，避免把合法属性误判成非法方块。 */
-    private String validate(int x, int y, int z, String block) {
+    public String validate(int x, int y, int z, String block) {
         if (selection != null && !selection.contains(x, y, z)) {
             return "坐标落在选区外";
         }
@@ -183,24 +227,42 @@ public final class VoxelWorld {
         return null;
     }
 
-    public WriteResult write(WriteResult result, int x, int y, int z,
+    public synchronized WriteResult write(WriteResult result, int x, int y, int z,
                              String block, String state, boolean addOnly) {
         String reason = validate(x, y, z, block);
         if (reason != null) {
             result.rejections.add(new Rejection(x, y, z, reason));
             return result;
         }
-        if (addOnly && voxels.containsKey(key(x, y, z))) {
+        long key = key(x, y, z);
+        if (voxels.size() >= capacity && !voxels.containsKey(key)) {
+            result.rejections.add(new Rejection(x, y, z, "本地体素达到上限"));
             return result;
         }
-        String normalized = block.contains(":") ? block : "minecraft:" + block;
-        voxels.put(key(x, y, z), new Voxel(x, y, z, normalized, state == null ? "" : state));
+        if (addOnly && voxels.containsKey(key) && !isAir(voxels.get(key))) {
+            result.skipped++;
+            return result;
+        }
+        String normalized = BlockStates.canonical(block, state);
+        if (normalized == null) {
+            result.rejections.add(new Rejection(x, y, z, "方块状态或属性无效"));
+            return result;
+        }
+        int bracket = normalized.indexOf('[');
+        Voxel value = new Voxel(x, y, z, BlockStates.base(normalized),
+                bracket < 0 ? "" : normalized.substring(bracket + 1, normalized.length()-1));
+        if (value.equals(voxels.get(key))) {
+            result.unchanged++;
+            return result;
+        }
+        voxels.put(key, value);
+        revision.incrementAndGet();
         result.placed++;
         result.touched(x, y, z);
         return result;
     }
 
-    public WriteResult erase(WriteResult result, int x, int y, int z) {
+    public synchronized WriteResult erase(WriteResult result, int x, int y, int z) {
         if (selection != null && !selection.contains(x, y, z)) {
             result.rejections.add(new Rejection(x, y, z, "坐标落在选区外"));
             return result;
@@ -212,6 +274,7 @@ public final class VoxelWorld {
             }
         }
         if (voxels.remove(key(x, y, z)) != null) {
+            revision.incrementAndGet();
             result.removed++;
             result.touched(x, y, z);
         }
@@ -245,13 +308,14 @@ public final class VoxelWorld {
 
     /** 当前真实占用的坐标范围；坐标一律以它为准，模型不必凭记忆推测。 */
     public int[] occupiedBounds() {
-        if (voxels.isEmpty()) {
-            return null;
-        }
+        return occupiedBounds(voxels.values());
+    }
+
+    public static int[] occupiedBounds(Iterable<Voxel> voxels) {
         int[] b = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE,
                 Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
         boolean found = false;
-        for (Voxel v : voxels.values()) {
+        for (Voxel v : voxels) {
             if (isAir(v)) {
                 continue;
             }

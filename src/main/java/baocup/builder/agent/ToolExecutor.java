@@ -81,8 +81,7 @@ public final class ToolExecutor {
 
     private void readState(JsonObject args, Outcome outcome) {
         String detail = Json.str(args, "detail", "summary");
-        int maxBlocks = Math.max(1, Json.integer(args, "maxBlocks",
-                BuilderConfig.agentMaxReadBlocks()));
+        int maxBlocks = Math.clamp(Json.integer(args, "maxBlocks",BuilderConfig.agentMaxReadBlocks()),1,200000);
         JsonObject result = new JsonObject();
         result.addProperty("coordinateSystem", "绝对世界整数坐标 [x,y,z]，与所有工具完全一致");
         result.add("selection", box(bounds.toArray()));
@@ -101,9 +100,8 @@ public final class ToolExecutor {
         }
         result.add("materials", materials);
 
-        if ("summary".equals(detail)) {
-            // 全量分层表只在总览里给；region / full 查询不该被 76 层统计淹没
-            result.add("layers", world.layerSummary());
+        if ("summary".equals(detail) || "compact".equals(detail)) {
+            if (Json.bool(args, "layers", false)) result.add("layers", world.layerSummary());
             result.addProperty("detail", "summary");
             outcome.result = Json.GSON.toJson(result);
             outcome.log = "读取状态摘要：" + world.realSize() + " 格真实方块";
@@ -251,18 +249,23 @@ public final class ToolExecutor {
         boolean addOnly = "add".equals(mode);
         int cap = BuilderConfig.agentMaxBlocksPerCall();
         VoxelWorld.WriteResult write = new VoxelWorld.WriteResult();
+        if (blocks.size() > cap) {
+            JsonObject denied = baocup.builder.agent.CommitProtocol.admission(blocks.size(),0,cap,false,0);
+            denied.addProperty("rejected",blocks.size());
+            outcome.result = Json.GSON.toJson(denied);
+            return;
+        }
         int seen = 0;
         for (JsonElement element : blocks) {
-            if (seen++ >= cap) {
-                write.rejections.add(new VoxelWorld.Rejection(0, 0, 0,
-                        "单次调用超过 " + cap + " 格上限，其余已忽略"));
-                break;
-            }
+            seen++;
             try {
                 JsonArray item = element.getAsJsonArray();
-                int x = item.get(0).getAsInt();
-                int y = item.get(1).getAsInt();
-                int z = item.get(2).getAsInt();
+                if (item.size() != 4 && item.size() != 5 || !item.get(3).getAsJsonPrimitive().isString()
+                        || item.size() == 5 && !item.get(4).getAsJsonPrimitive().isString())
+                    throw new IllegalArgumentException("需要 [x,y,z,block,state?]");
+                int x = Json.exactInteger(item.get(0));
+                int y = Json.exactInteger(item.get(1));
+                int z = Json.exactInteger(item.get(2));
                 String block = item.get(3).getAsString();
                 String state = item.size() > 4 ? item.get(4).getAsString() : "";
                 world.write(write, x, y, z, block, state, addOnly);
@@ -469,36 +472,48 @@ public final class ToolExecutor {
 
     private void capture(JsonObject args, Outcome outcome, List<Placement> terrain,
                          Bounds terrainBounds, int unloadedColumns) {
-        boolean terrainRendered = terrain != null && !terrain.isEmpty();
-        // 渲染用「地形 + 会话」合并表：会话方块覆盖地形（建筑盖在地形上）。
+        boolean worldRequested = terrainBounds != null;
+        boolean sampled = terrain != null && !terrain.isEmpty();
         Map<Long, Placement> merged = new LinkedHashMap<>();
-        if (terrainRendered) {
-            for (Placement p : terrain) {
-                merged.put(VoxelWorld.key(p.x, p.y, p.z), p);
-            }
+        if (sampled) for (Placement p : terrain) {
+            if (p.air()) continue;
+            p.sampledWorld = true;
+            merged.put(p.key(),p);
         }
-        for (Placement p : world.placements()) {
-            merged.put(VoxelWorld.key(p.x, p.y, p.z), p);
+        boolean includeDraft = !worldRequested || Json.bool(args,"includeDraft",true);
+        if (includeDraft) for (Placement p : world.placements()) {
+            if (p.air()) merged.remove(p.key());
+            else merged.put(p.key(),p);
         }
-        List<Placement> renderPlacements = terrainRendered
-                ? new ArrayList<>(merged.values()) : world.placements();
+        List<Placement> renderPlacements = new ArrayList<>(merged.values());
+        Bounds renderBox = bounds.copy();
+        for (Placement p : renderPlacements) {
+            renderBox.x1 = Math.min(renderBox.x1,p.x);
+            renderBox.y1 = Math.min(renderBox.y1,p.y);
+            renderBox.z1 = Math.min(renderBox.z1,p.z);
+            renderBox.x2 = Math.max(renderBox.x2,p.x);
+            renderBox.y2 = Math.max(renderBox.y2,p.y);
+            renderBox.z2 = Math.max(renderBox.z2,p.z);
+        }
         String view = Json.str(args, "view", "around");
         String reason = Json.str(args, "reason", "");
         boolean orthoSet = args.has("orthographic");
         boolean ortho = orthoSet && args.get("orthographic").getAsBoolean();
         double orthoWidth = Math.max(0, Json.dbl(args, "orthoWidth", 0));
-        // mode=world 已有真实地形，默认不再画占位棋盘格（除非显式要求）。
-        boolean groundGrid = args.has("groundGrid")
-                ? args.get("groundGrid").getAsBoolean() : !terrainRendered;
+        boolean groundGrid = !worldRequested && Json.bool(args,"groundGrid",true);
+        JsonArray cameraChanges = new JsonArray();
         int maxCameras = Math.max(1, Math.min(
                 Json.integer(args, "maxCameras", BuilderConfig.visionMaxImages()),
                 BuilderConfig.visionMaxImages()));
         List<CameraPose> poses = new ArrayList<>();
         JsonArray cameras = args.getAsJsonArray("cameras");
         if (cameras != null && cameras.size() > 0) {
+            int cameraIndex = 0;
             for (JsonElement element : cameras) {
+                cameraIndex++;
                 if (poses.size() >= maxCameras || !element.isJsonObject()) {
-                    break;
+                    cameraChanges.add(cameraIndex + (poses.size() >= maxCameras ? ":LIMIT" : ":INVALID"));
+                    continue;
                 }
                 JsonObject o = element.getAsJsonObject();
                 try {
@@ -527,7 +542,7 @@ public final class ToolExecutor {
                     pose.orthoWidth = Json.dbl(o, "orthoWidth", orthoWidth);
                     poses.add(pose);
                 } catch (Exception ignored) {
-                    // 单台机位参数非法时跳过，不影响其余机位
+                    cameraChanges.add(cameraIndex + ":INVALID");
                 }
             }
         }
@@ -566,30 +581,32 @@ public final class ToolExecutor {
             }
         }
         captureIndex++;
-        String prefix = "v" + (version + 1) + "-agent" + captureIndex;
+        String prefix = "v" + (version + 1) + "-agent" + captureIndex + "-" + System.currentTimeMillis();
         // 机位卡在实心方块里会渲染出 100% 实心的废图：先向上外移找空气，找不到就丢弃
         List<CameraPose> usable = new ArrayList<>();
         int relocatedCameras = 0;
-        int droppedCameras = 0;
+        int droppedCameras = cameraChanges.size();
         for (CameraPose pose : poses) {
             int px = (int) Math.floor(pose.x);
             int py = (int) Math.floor(pose.y);
             int pz = (int) Math.floor(pose.z);
-            if (!merged.containsKey(VoxelWorld.key(px, py, pz))) {
+            if (!VisualRenderer.inside(merged.get(VoxelWorld.key(px, py, pz)),pose.x,pose.y,pose.z)) {
                 usable.add(pose);
                 continue;
             }
             boolean moved = false;
             for (int up = 1; up <= 8; up++) {
-                if (!merged.containsKey(VoxelWorld.key(px, py + up, pz))) {
+                if (!VisualRenderer.inside(merged.get(VoxelWorld.key(px, py + up, pz)),pose.x,py+up+0.5,pose.z)) {
                     pose.y = py + up + 0.5;
                     usable.add(pose);
+                    cameraChanges.add(pose.name + ":INSIDE_SOLID_UP_" + up);
                     relocatedCameras++;
                     moved = true;
                     break;
                 }
             }
             if (!moved) {
+                cameraChanges.add(pose.name + ":NO_CLEAR_POSITION");
                 droppedCameras++;
             }
         }
@@ -603,18 +620,36 @@ public final class ToolExecutor {
                 pose.orthoWidth = orthoWidth;
             }
         }
-        VisualInspection.Batch batch = VisualInspection.capture(taskId, version + 1, bounds,
+        VisualInspection.Batch batch = VisualInspection.capture(taskId, version + 1, renderBox,
                 renderPlacements, poses, captureDir,
                 BuilderConfig.VISUAL_WIDTH.getAsInt(), BuilderConfig.VISUAL_HEIGHT.getAsInt(),
-                prefix, terrainRendered, terrainRendered ? terrain.size() : 0, unloadedColumns);
+                prefix, worldRequested, sampled ? terrain.size() : 0, unloadedColumns);
         // 照片一律渲染并落盘；MCP 只回文本与绝对路径，不回传图片字节
         outcome.captures.addAll(batch.lines);
 
         JsonArray cameraInfo = new JsonArray();
         int insideSolidCount = 0;
+        int terrainPixels = 0;
+        int fallbackShapes = 0;
         for (CameraPose pose : poses) {
             JsonObject info = new JsonObject();
             info.addProperty("name", pose.name);
+            VisualRenderer.Frame frame = batch.views.get(pose.id);
+            info.addProperty("rendered",frame != null);
+            info.addProperty("terrainSampled",sampled);
+            info.addProperty("terrainVisible",frame != null && frame.terrainPixels > 0);
+            if (frame != null) {
+                info.addProperty("blockPixels",frame.blockPixels);
+                info.addProperty("skyPixels",frame.skyPixels);
+                info.addProperty("terrainPixels",frame.terrainPixels);
+                info.addProperty("placeholderPixels",frame.placeholderPixels);
+                info.addProperty("shapeFallbacks",frame.shapeFallbacks);
+                info.addProperty("degraded",frame.shapeFallbacks>0 || worldRequested && (!sampled || unloadedColumns>0));
+                info.addProperty("width",frame.width);
+                info.addProperty("height",frame.height);
+                terrainPixels += frame.terrainPixels;
+                fallbackShapes += frame.shapeFallbacks;
+            } else cameraChanges.add(pose.name + ":RENDER_FAILED");
             info.addProperty("x", pose.x);
             info.addProperty("y", pose.y);
             info.addProperty("z", pose.z);
@@ -622,8 +657,8 @@ public final class ToolExecutor {
             info.addProperty("pitch", pose.pitch);
             info.addProperty("fov", pose.fov);
             info.addProperty("reason", pose.reason);
-            boolean insideSolid = merged.containsKey(VoxelWorld.key((int) Math.floor(pose.x),
-                    (int) Math.floor(pose.y), (int) Math.floor(pose.z)));
+            boolean insideSolid = VisualRenderer.inside(merged.get(VoxelWorld.key((int) Math.floor(pose.x),
+                    (int) Math.floor(pose.y), (int) Math.floor(pose.z))),pose.x,pose.y,pose.z);
             info.addProperty("insideSolid", insideSolid);
             if (insideSolid) {
                 insideSolidCount++;
@@ -648,28 +683,26 @@ public final class ToolExecutor {
         }
         String attach = "照片已落盘到本机（路径见 photoPaths / localReport），MCP 只回文本、不回传图片字节；"
                 + "环境能读本地文件时可直接打开 PNG 核对，否则用 read_state 核对建筑状态";
-        result.addProperty("mode", terrainRendered ? "world" : "session");
-        result.addProperty("terrainRendered", terrainRendered);
-        boolean worldRequested = terrainBounds != null;
+        result.addProperty("mode",worldRequested ? "world" : "session");
+        result.addProperty("includeDraft",includeDraft);
+        result.addProperty("terrainRendered",terrainPixels > 0);
+        result.addProperty("terrainSampled",sampled);
+        result.addProperty("terrainVisible",terrainPixels > 0);
+        result.addProperty("terrainPixels",terrainPixels);
+        result.addProperty("shapeFallbacks",fallbackShapes);
+        result.add("renderBounds",box(renderBox.toArray()));
+        result.add("cameraChanges",cameraChanges);
+        if (batch.lines.isEmpty() || batch.lines.size() < poses.size()) {
+            result.addProperty("error","部分机位无法渲染或写盘");
+            result.addProperty("code",batch.lines.isEmpty() ? "CAPTURE_FAILED" : "PARTIAL");
+        }
         if (worldRequested) {
-            result.addProperty("terrainBlocks", terrain == null ? 0 : terrain.size());
-            result.addProperty("unloadedColumns", unloadedColumns);
-            result.addProperty("worldCaptureFallback", !terrainRendered);
-        }
-        if (terrainRendered) {
-            result.addProperty("note", attach
-                    + "；已合并真实地形（" + terrain.size() + " 格地表）作为环境，可据此判断建筑与周边关系；"
-                    + "植被以方块近似、实体 / 光照未渲染"
-                    + (unloadedColumns > 0 ? "；有 " + unloadedColumns + " 列区块未加载，边缘可能露出占位基准面" : ""));
-        } else {
-            String fallback = worldRequested
-                    ? "；请求了 world 模式，但没有采样到真实地形（unloadedColumns=" + unloadedColumns
-                            + "），先加载建筑附近区块后重拍"
-                    : "；照片只含本次建造生成的方块，天空渐变与绿色棋盘格草地是占位背景，"
-                            + "真实地形 / 植被 / 相邻建筑 / 实体 / 光照都没有渲染，不要据此判断周边环境；"
-                            + "要看真实环境用 capture(mode=world)";
-            result.addProperty("note", attach + fallback);
-        }
+            result.addProperty("terrainBlocks",sampled ? terrain.size() : 0);
+            result.addProperty("unloadedColumns",unloadedColumns);
+            result.addProperty("worldCaptureFallback",!sampled);
+            result.addProperty("degraded",!sampled || unloadedColumns > 0 || fallbackShapes > 0 || droppedCameras > 0);
+            result.addProperty("note", attach + "；地形命中按像素统计。缺样处留空，未模拟游戏光照和实体。");
+        } else result.addProperty("note", attach + "；局部草稿模式不含真实世界。");
         result.addProperty("localReport", batch.localReport);
         result.addProperty("totalBlocks", world.realSize());
         // 照片落盘位置：MCP 不回传图片字节，必须给可直接读取的绝对路径
@@ -685,10 +718,6 @@ public final class ToolExecutor {
             }
         }
         result.add("photoPaths", photoPaths);
-        // 拍照是「这一段做完了」的自然决策点，这里直接提醒提交，避免攒到最后忘掉
-        result.addProperty("submitHint",
-                "造型确认无误就立刻调用 submit_build 把这一段写进世界，再继续下一段；"
-                        + "不要等全部做完才提交");
         outcome.result = Json.GSON.toJson(result);
         outcome.log = "拍照查看：" + batch.lines.size() + " 张 / " + poses.size()
                 + " 台机位（绝对坐标由外部 Agent 指定），理由「" + reason + "」";
@@ -704,6 +733,9 @@ public final class ToolExecutor {
         JsonObject result = new JsonObject();
         result.addProperty("tool", tool);
         result.addProperty("placed", write.placed);
+        result.addProperty("unchanged", write.unchanged);
+        result.addProperty("skipped", write.skipped);
+        result.addProperty("accepted", write.placed + write.unchanged + write.removed);
         result.addProperty("removed", write.removed);
         result.add("actualBounds", write.actualBounds());
         int total = write.rejections.size();
@@ -743,7 +775,7 @@ public final class ToolExecutor {
         int[] box = new int[6];
         try {
             for (int i = 0; i < 6; i++) {
-                box[i] = array.get(i).getAsInt();
+                box[i] = Json.exactInteger(array.get(i));
             }
         } catch (Exception e) {
             return null;

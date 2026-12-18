@@ -14,6 +14,7 @@ public final class SelectionStore {
     public static final class Entry {
         public String dimension = "minecraft:overworld";
         public int[] bounds;
+        public String taskId = "";
 
         public Entry() {
         }
@@ -46,8 +47,10 @@ public final class SelectionStore {
         return entries.get(player.toString());
     }
 
-    public void set(UUID player, Bounds bounds, String dimension) {
-        entries.put(player.toString(), new Entry(dimension, bounds.toArray()));
+    public void set(UUID player, Bounds bounds, String dimension, String taskId) {
+        Entry entry = new Entry(dimension, bounds.toArray());
+        entry.taskId = taskId;
+        entries.put(player.toString(), entry);
     }
 
     public void remove(UUID player) {

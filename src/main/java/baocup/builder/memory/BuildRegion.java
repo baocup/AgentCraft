@@ -16,6 +16,8 @@ public final class BuildRegion {
     public String status = PLANNED;
     public int progress;
     public long blocksPlaced;
+    public long subtreeBlocks = -1;
+    public int confirmedVersion;
     public int[] bounds;
     public long createdAt = System.currentTimeMillis();
     public long updatedAt = createdAt;
@@ -52,6 +54,8 @@ public final class BuildRegion {
         copy.status = status;
         copy.progress = progress;
         copy.blocksPlaced = blocksPlaced;
+        copy.subtreeBlocks = subtreeBlocks;
+        copy.confirmedVersion = confirmedVersion;
         copy.bounds = bounds == null ? null : bounds.clone();
         copy.createdAt = createdAt;
         copy.updatedAt = updatedAt;

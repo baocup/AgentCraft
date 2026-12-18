@@ -30,7 +30,7 @@ public final class McpServer {
     /** 与 2025-06-18 版 MCP 规范对齐；客户端传更老的版本也会被接受。 */
     public static final String PROTOCOL_VERSION = "2025-06-18";
     private static final String SERVER_NAME = "minecraft-builder";
-    private static final String SERVER_VERSION = "1.0.0";
+    private static final String SERVER_VERSION = "2.0.0";
 
     private final String token;
     private final Supplier<JsonArray> toolsSupplier;
@@ -59,8 +59,10 @@ public final class McpServer {
         http.createContext("/mcp", this::handle);
         http.start();
         BuilderMod.LOGGER.info("[建造] MCP 已监听 http://{}:{}/mcp（Tool calling 直连，不读文件）",
-                host, port);
+                host, port());
     }
+
+    public int port() { return http == null ? -1 : http.getAddress().getPort(); }
 
     public void stop() {
         if (http != null) {
@@ -85,10 +87,15 @@ public final class McpServer {
             }
             JsonElement request;
             try (InputStream in = exchange.getRequestBody()) {
-                request = Json.GSON.fromJson(
-                        new String(in.readAllBytes(), StandardCharsets.UTF_8), JsonElement.class);
+                byte[] raw = in.readNBytes(32*1024*1024+1);
+                if (raw.length>32*1024*1024) {
+                    respond(exchange,413,rpcError(-32600,"请求超过 32 MiB，请分批调用").toString());
+                    return;
+                }
+                if (raw.length==0) throw new IllegalArgumentException("空请求");
+                request = Json.GSON.fromJson(new String(raw, StandardCharsets.UTF_8), JsonElement.class);
             } catch (Exception e) {
-                respond(exchange, 400, "{\"error\":\"请求不是合法 JSON\"}");
+                respond(exchange, 400, rpcError(-32700, "请求不是合法 JSON").toString());
                 return;
             }
             boolean initialize = containsInitialize(request);
@@ -157,9 +164,10 @@ public final class McpServer {
     /** 支持单条与批量 JSON-RPC；通知不产生响应。 */
     public JsonElement dispatch(JsonElement request) {
         if (request == null || request.isJsonNull()) {
-            return null;
+            return rpcError(-32600, "无效 JSON-RPC 请求");
         }
         if (request.isJsonArray()) {
+            if (request.getAsJsonArray().isEmpty()) return rpcError(-32600, "空批次");
             JsonArray responses = new JsonArray();
             for (JsonElement item : request.getAsJsonArray()) {
                 JsonObject one = dispatchOne(item);
@@ -172,12 +180,24 @@ public final class McpServer {
         return dispatchOne(request);
     }
 
+    private static JsonObject rpcError(int code, String message) {
+        JsonObject response = new JsonObject();
+        response.addProperty("jsonrpc", "2.0");
+        response.add("id", com.google.gson.JsonNull.INSTANCE);
+        response.add("error", error(code, message));
+        return response;
+    }
+
     private JsonObject dispatchOne(JsonElement element) {
-        if (element == null || !element.isJsonObject()) {
-            return null;
-        }
+        if (element == null || !element.isJsonObject()) return rpcError(-32600, "无效请求");
         JsonObject request = element.getAsJsonObject();
+        if (!"2.0".equals(Json.str(request, "jsonrpc", "")) || Json.str(request, "method", "").isBlank()
+                || !request.get("method").isJsonPrimitive() || !request.getAsJsonPrimitive("method").isString()) {
+            return rpcError(-32600, "无效请求");
+        }
         JsonElement id = request.get("id");
+        if (id != null && !id.isJsonNull() && (!id.isJsonPrimitive() || id.getAsJsonPrimitive().isBoolean()))
+            return rpcError(-32600,"无效请求编号");
         if (id == null || id.isJsonNull()) {
             return null;
         }
@@ -185,11 +205,20 @@ public final class McpServer {
         JsonObject response = new JsonObject();
         response.addProperty("jsonrpc", "2.0");
         response.add("id", id);
+        if ("tools/call".equals(method)) {
+            JsonObject params = Json.child(request, "params");
+            if (params == null || Json.str(params, "name", "").isBlank()
+                    || !params.get("name").isJsonPrimitive() || !params.getAsJsonPrimitive("name").isString()
+                    || params.has("arguments") && !params.get("arguments").isJsonObject()) {
+                response.add("error", error(-32602, "工具参数无效"));
+                return response;
+            }
+        }
         try {
             JsonObject result = switch (method) {
                 case "initialize" -> initializeResult();
                 case "ping" -> new JsonObject();
-                case "tools/list" -> toolsList();
+                case "tools/list" -> toolsList(Json.child(request, "params"));
                 case "tools/call" -> toolCall(request.getAsJsonObject("params"));
                 default -> null;
             };
@@ -217,22 +246,27 @@ public final class McpServer {
         info.addProperty("name", SERVER_NAME);
         info.addProperty("version", SERVER_VERSION);
         result.add("serverInfo", info);
-        // MCP 规范字段是 instructions（原来的 serverInstruction 会被客户端忽略）
-        result.addProperty("instructions",
-                "所有坐标都是绝对世界整数坐标。选区由玩家手杖决定，也可调用 request_bounds 自主设定；"
-                        + "但改选区会重置本地建模，调用前请先 submit_build。"
-                        + "建模只在客户端本地，必须 submit_build 才会写进世界：它只提交相对上次的变化，"
-                        + "本地删除会以 minecraft:air 传播。照片以 captureDir / photoPaths 绝对路径落盘，"
-                        + "MCP 不回传图片字节。");
+        result.addProperty("instructions", "先取 get_capabilities 和 get_context。手杖模式省略 agentId，"
+                + "注册模式先 agent_register 再 claim_bounds，后续带 agentId。绝对坐标，本地修改需 submit_build，"
+                + "按 commitId 等待并对账。detail=summary 精简回执，get_tool_help 查看单工具参数。");
         return result;
     }
 
-    private JsonObject toolsList() {
+    private JsonObject toolsList(JsonObject params) {
         JsonArray tools = toolsSupplier == null ? new JsonArray() : toolsSupplier.get();
         if (tools == null) {
             tools = new JsonArray();
         }
         JsonObject result = new JsonObject();
+        if ("summary".equals(Json.str(params, "detail", ""))) {
+            JsonArray brief = new JsonArray();
+            for (JsonElement element : tools) {
+                JsonObject one = element.getAsJsonObject().deepCopy();
+                one.add("inputSchema", com.google.gson.JsonParser.parseString("{type:'object'}"));
+                brief.add(one);
+            }
+            tools = brief;
+        }
         result.add("tools", tools);
         return result;
     }
@@ -250,14 +284,36 @@ public final class McpServer {
             if (arguments == null) {
                 arguments = new JsonObject();
             }
+            long start = System.nanoTime();
             JsonObject payload = toolCaller == null ? null
                     : toolCaller.apply(name, arguments);
             if (payload == null) {
                 payload = new JsonObject();
                 payload.addProperty("error", "未知工具：" + name);
             }
-            failed = Json.bool(payload, "isError", false);
+            payload = payload.deepCopy();
+            failed = ToolResults.failed(name, payload);
             payload.remove("isError");
+            JsonElement queue = payload.remove("_queueMicros");
+            String run = Json.str(Json.child(params,"_meta"),"agentcraft/run","");
+            if (run.matches("[a-f0-9]{32}")) {
+                JsonObject metrics = new JsonObject();
+                metrics.addProperty("run", run);
+                metrics.addProperty("callMicros",(System.nanoTime()-start)/1000L);
+                if (queue!=null) metrics.add("queueMicros",queue);
+                for (String key : new String[]{"sampledColumns","loadedColumns","reads","scanned","checked",
+                        "tickMicros","peakTickMicros","totalTickMicros","commitTicks","written","rejected"}) {
+                    var value = payload.get(key);
+                    if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+                        metrics.add(key,value);
+                    }
+                }
+                if (failed) metrics.addProperty("failure",Json.str(payload,"code","UNKNOWN"));
+                JsonObject metadata = new JsonObject();
+                metadata.add("agentcraft/metrics",metrics);
+                result.add("_meta",metadata);
+            }
+            if (Json.bool(Json.child(params, "_meta"), "structuredContent", false)) result.add("structuredContent", payload);
             JsonObject text = new JsonObject();
             text.addProperty("type", "text");
             text.addProperty("text", Json.GSON.toJson(payload));

@@ -29,6 +29,8 @@ import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 public class BuilderMod {
     public static final String MODID = "agentcraft";
     public static final Logger LOGGER = LogUtils.getLogger();
+    private static volatile String version = "UNKNOWN";
+    public static String version() { return version; }
 
     /**
      * 由客户端专属类注入。这样公共注册代码无需引用任何客户端类，专用服务器也不会加载它们。
@@ -38,6 +40,7 @@ public class BuilderMod {
     public static volatile Consumer<ModPackets.S2CQueryResult> clientQueryHandler = null;
 
     public BuilderMod(IEventBus modEventBus, ModContainer container) {
+        version = container.getModInfo().getVersion().toString();
         ModItems.ITEMS.register(modEventBus);
 
         modEventBus.addListener(this::registerPayloads);
@@ -47,7 +50,7 @@ public class BuilderMod {
     }
 
     private void registerPayloads(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar("1");
+        PayloadRegistrar registrar = event.registrar(baocup.builder.agent.CommitProtocol.VERSION);
         registrar.playToServer(ModPackets.C2SAction.TYPE, ModPackets.C2SAction.STREAM_CODEC,
                 (payload, context) -> AgentManager.get().handleAction(context.player(), payload));
         registrar.playToServer(ModPackets.C2SCommit.TYPE, ModPackets.C2SCommit.STREAM_CODEC,

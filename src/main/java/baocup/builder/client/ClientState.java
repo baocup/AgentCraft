@@ -10,6 +10,12 @@ import java.util.Map;
 /** 服务端状态快照的客户端镜像，字段与 StateSnapshot 一一对应。 */
 public final class ClientState {
     public String taskId = "";
+    public String worldId = "";
+    public String projectId = "";
+    public String permissionVersion = "";
+    public boolean archiveEnabled;
+    public int pendingCapacity;
+    public com.google.gson.JsonObject commit;
     public String owner = "";
     public String dimension = "";
     public String status = "IDLE";
@@ -39,6 +45,8 @@ public final class ClientState {
         public String status = "PLANNED";
         public int progress;
         public long blocksPlaced;
+        public long subtreeBlocks = -1;
+        public int confirmedVersion;
         public int[] bounds;
         public long createdAt;
         public long updatedAt;

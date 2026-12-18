@@ -1,18 +1,8 @@
 [
-  {
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {
-      "protocolVersion": "2025-06-18",
-      "capabilities": {},
-      "clientInfo": { "name": "local-agent", "version": "1.0.0" }
-    }
-  },
-  {
-    "jsonrpc": "2.0",
-    "id": 2,
-    "method": "tools/list",
-    "params": {}
-  }
+  {"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"builder-example","version":"2"}},"id":1},
+  {"jsonrpc":"2.0","method":"notifications/initialized"},
+  {"jsonrpc":"2.0","method":"tools/list","params":{"detail":"summary"},"id":2},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_capabilities","arguments":{}},"id":3},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_context","arguments":{"detail":"summary"}},"id":4},
+  {"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_tool_help","arguments":{"name":"build_component"}},"id":5}
 ]

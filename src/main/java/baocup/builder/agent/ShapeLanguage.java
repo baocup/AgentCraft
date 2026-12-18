@@ -338,7 +338,7 @@ public final class ShapeLanguage {
         int[] box = new int[6];
         for (int i = 0; i < 6; i++) {
             try {
-                box[i] = array.get(i).getAsInt();
+                box[i] = baocup.builder.util.Json.exactInteger(array.get(i));
             } catch (Exception e) {
                 throw new ShapeException("region 的第 " + (i + 1) + " 项不是整数");
             }
@@ -350,8 +350,8 @@ public final class ShapeLanguage {
         if (selection != null) {
             int[] clipped = selection.clamp(normalized[0], normalized[1], normalized[2],
                     normalized[3], normalized[4], normalized[5]);
-            if (clipped == null) {
-                throw new ShapeException("region 完全在选区外，已拒绝");
+            if (clipped == null || !java.util.Arrays.equals(clipped, normalized)) {
+                throw new ShapeException("region 超出当前选区，请先调整范围");
             }
             return clipped;
         }

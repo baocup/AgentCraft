@@ -205,8 +205,16 @@ public class BuilderScreen extends Screen {
             g.drawString(font, fit("默认不选点；点「选根区/选子区/选禁建区」武装后左键两点，完成即自动退出。", cw - 16), cx + 8, cy + 24, 0xB8C4D0);
         } else {
             g.drawString(font, fit(a.name, cw - 160), cx + 8, cy + 6, 0xFFFFFF);
-            g.drawString(font, status(a.status) + " · 进度 " + a.progress + "% · 已放置 " + a.blocksPlaced, cx + 8, cy + 20, 0xB8C4D0);
-            g.drawString(font, ab == null ? "无边界" : fit(ab.display(), cw - 16), cx + 8, cy + 34, 0x8FA0B0);
+            g.drawString(font, fit(status(a.status) + " " + a.progress + "% · 直接写入 " + a.blocksPlaced
+                    + " · 子树占用 " + (a.subtreeBlocks < 0 ? "未知" : a.subtreeBlocks)
+                    + " · 累计写入 " + state.blocksPlacedTotal, cw - 16), cx + 8, cy + 18, 0xB8C4D0);
+            g.drawString(font, ab == null ? "无边界" : fit(ab.display(), cw - 16), cx + 8, cy + 30, 0x8FA0B0);
+            if (state.commit != null) {
+                var c = state.commit;
+                g.drawString(font, fit("本批 " + baocup.builder.util.Json.str(c, "phase", "")
+                        + " · " + baocup.builder.util.Json.integer(c, "written", 0)
+                        + "/" + baocup.builder.util.Json.integer(c, "total", 0), cw - 16), cx + 8, cy + 42, 0x6FC3FF);
+            }
             g.drawString(font, fit("聚焦：" + a.id, 140), cx + cw - 148, cy + 6, 0x6FC3FF);
         }
         g.drawString(font, "根建造区坐标（无体积上限）", cx, cy + 62, 0xD0D8E0);
@@ -236,7 +244,7 @@ public class BuilderScreen extends Screen {
             int tx = cx + 6 + r.depth * 10;
             int textW = cw - 214 - r.depth * 10;
             g.drawString(font, fit(r.item.name, textW), tx, y + 5, 0xFFFFFF);
-            g.drawString(font, fit(status(r.item.status) + " " + r.item.progress + "% · " + r.item.blocksPlaced + " 块", textW), tx, y + 17, 0xB8C4D0);
+            g.drawString(font, fit(status(r.item.status) + " " + r.item.progress + "% · 直接 " + r.item.blocksPlaced + " · 子树 " + (r.item.subtreeBlocks < 0 ? "?" : r.item.subtreeBlocks), textW), tx, y + 17, 0xB8C4D0);
             Bounds b = r.item.bounds();
             g.drawString(font, fit(b == null ? "无边界" : b.display(), textW), tx, y + 29, 0x8FA0B0);
             // 二级子区（depth≥2）不能再建子区：按钮置灰禁用

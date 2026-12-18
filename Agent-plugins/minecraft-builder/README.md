@@ -1,99 +1,41 @@
-# Minecraft builder plugin
+# Minecraft builder for DeepSeek Harness
 
-Turns the bundled [`minecraft-builder`](./skills/minecraft-builder/SKILL.md) skill folder into a
-DeepSeek Harness bundle: one plugin row registers the skill and contributes the running Minecraft
-client's local MCP server to the harness, so the agent gets both the instructions and the tools
-(`mcp__minecraft_builder__get_context`, `…__draw_shape`, `…__validate_build`, `…__submit_build`, and
-the rest of the 40 builder tools, including the multi-agent ones: `agent_register`, `claim_bounds`,
-`renew_claim`, `release_claim`, `list_claims`, `list_agents`, and the lead-agent acceptance tool
-`review_build`). Several agents can build at the same time through one endpoint: each registers its
-own `agentId`, claims a non-overlapping region, and queues (`wait=true`) when the space is taken.
-Claims carry a lease, so a crashed agent never holds a region forever.
+The bundle registers the [minecraft-builder skill](skills/minecraft-builder/SKILL.md) and a Streamable HTTP connection to the running Minecraft client's MCP endpoint. The game client and server must use matching AgentCraft releases. Version 0.1.0-alpha.10 uses network protocol 2. See the [generated catalog](../../docs/minecraft-builder-tools.md) and the [project guide](../../README.md).
 
-**The root region is player-owned.** The player selects one total root with the wand; each agent
-inherits it read-only on `agent_register` and cannot modify it. `claim_bounds` claims a space inside
-that root and auto-creates a focused level-1 sub-region (the root never changes); agents may
-`create_region` a level-2 sub-region inside it, with nesting capped at two levels.
+## Install and verify
 
-For a simple single-agent build, keep the wand held and omit `agentId`; this uses the current wand
-task directly and skips registration and region claims. Register an agent when task isolation or
-multi-agent coordination is needed.
+In the Web GUI, choose **Plugins → Add plugin**, select the absolute path to this directory and enable **Minecraft builder** for the intended profile. Open the client with `[mcp] mcpEnabled = true` in `config/agentcraft-common.toml`. Check the listening address in the game log. Each client needs a separate port and plugin row. The MCP manager retries connections when Minecraft restarts.
 
-**Multi-agent builds must partition.** With two or more registered agents, modeling directly in the
-root region is rejected: each agent must `claim_bounds` a non-overlapping level-1 sub-region (auto-
-created and focused) before building (`limits.requireSubregionsMultiAgent`, default on; single-agent
-and wand paths are unaffected). When every sub-region is submitted, the lead agent runs `review_build` to
-check neighbour seams, height misalignment and build quality across regions; it returns per-region
-stats, seam samples with fixable coordinates, and a `pass` flag with actionable advice. The build is
-only accepted once `pass=true`.
+Call `mcp__minecraft_builder__get_capabilities` to inspect protocol, tool fingerprint, limits and summary support. `get_context` confirms the current world, project, task, dimension, region and revision. Ask for `get_tool_help` for one definition at a time. `tools/list` includes the full schema by default and accepts `detail=summary` for deferred discovery.
 
-## What it adds
-
-- **Skill `minecraft-builder`** — the full instruction body from
-  [`SKILL.md`](./skills/minecraft-builder/SKILL.md), with `examples/` as its resource directory. The
-  catalog copy (name, description, when-to-use) is parsed from that file's frontmatter. This bundled
-  folder is the single source of truth for the skill; edit it here and reload the plugin.
-- **MCP server `minecraft_builder`** — registered with the harness MCP manager on
-  `http://127.0.0.1:8765/mcp` (Streamable HTTP), the endpoint the game client opens on
-  `127.0.0.1:8765`. The manager owns reconnects, so closing the game keeps the skill and retries the
-  connection; restarting the game does not need a harness restart.
-
-## Requirements
-
-- The game client is running with `[mcp] mcpEnabled = true` in `config/agentcraft-common.toml`
-  (`run/config/` in a dev environment), and its log shows
-  `[建造] 本地 MCP 已监听 http://127.0.0.1:8765/mcp`.
-- The player holds the external build wand (`external_build_wand`). Tools act on the task bound to
-  that wand; no tool takes a `taskId`.
-- One client instance per port. With several clients running, give each its own `mcpPort` and point
-  this row's `url` at the one the agent should drive.
-
-## Configuration
-
-The row accepts an optional `config` mapping; every field is optional:
-
-| Field | Default | Meaning |
+| Configuration field | Default | Purpose |
 |---|---|---|
-| `url` | `http://127.0.0.1:8765/mcp` | Client MCP endpoint |
-| `serverName` | `minecraft_builder` | Tool namespace: `mcp__<serverName>__<tool>` |
-| `token` | unset | Sent as `Authorization: Bearer <token>` when `mcpToken` is configured in the game |
-| `headers` | unset | Extra request headers; merged before the token header |
-| `startupTimeoutMs` | `15000` | Budget for the initial connect and tool sync |
-| `toolCallTimeoutMs` | `120000` | Per-call budget, matching the game's `mcpToolTimeoutSeconds` default |
+| `url` | `http://127.0.0.1:8765/mcp` | Client endpoint |
+| `serverName` | `minecraft_builder` | Namespace for `mcp__<serverName>__<tool>` |
+| `token` | unset | Bearer token matching the client's `mcpToken` |
+| `headers` | unset | Request headers. A supplied Authorization header takes precedence |
+| `startupTimeoutMs` | `15000` | Initial connection and tool discovery |
+| `toolCallTimeoutMs` | `120000` | Harness timeout for one request |
 
-`MINECRAFT_MCP_URL` and `MINECRAFT_MCP_TOKEN` are read only when the matching config field is absent.
-A token may also be written as the credential template `${credential:MINECRAFT_MCP_TOKEN}`, which
-the MCP manager resolves through the credentials provider.
+The plugin reads `MINECRAFT_MCP_URL` and `MINECRAFT_MCP_TOKEN` if the corresponding fields are unset. The manager can resolve `${credential:MINECRAFT_MCP_TOKEN}` through the credential provider.
 
-## Install
+## Build and verify
 
-The bundle is a local directory. In the Web GUI, **Plugins** > **Add plugin** accepts a local
-directory; the plugin manager tool installs it with the absolute path to this directory. The row
-appears as **Minecraft builder** and can be enabled or disabled per profile.
+Use the wand to select a root region. With the wand held, omit `agentId` for a [single building](skills/minecraft-builder/examples/02_build_house.json). After a player has selected a project, [registration](skills/minecraft-builder/examples/04_registered.json) can also use the last selection with the wand put away. Keep using the returned `agentId`, claim a region and wait for `ACTIVE`. Renew queued and active leases before they expire. An unresolved transaction reserves its area until reviewed.
 
-## Verify
+The client defaults to three registered agents, configurable from 1 to 16. The [two-agent example](skills/minecraft-builder/examples/03_multi_agent_partition.json) uses non-overlapping claims in the same project. Each claim creates or reuses a first-level region with room for a second level. The coordinator records every expected region and crossing with `set_project_plan`. To update the plan, inspect `list_regions.planId` and pass the reviewed value as `expectedPlanId`.
 
-1. `Plugins` lists **Minecraft builder** and the row is enabled.
-2. With the game running, a new session exposes `mcp__minecraft_builder__get_context`; calling it
-   returns the current task, root bounds and focused region.
-3. The session catalog lists the `minecraft-builder` skill, and loading it returns the bundled
-   instructions.
+Validate a fixed revision, check access in the draft and inspect world previews. `submit_build` starts a transaction. Wait for that `commitId`, verify the new version and archive policy, then read back stable block states and explicit clearances before marking a region complete. On timeout, inspect the original request and transaction. Use `review_build` for the recorded plan and `check_access` for walkability and interactions. Completed regions remain reviewable after claims are released. The game writes PNG files to `agentcraft-captures/<taskId>/<regionId>/`. Final visual review is manual.
 
-## Files
+## Skill source and tests
 
-| Path | Purpose |
-|---|---|
-| `index.js` | Host plugin: skill registration and MCP server contribution |
-| `cordis.patch.yml` | Inserts the plugin row |
-| `skills/minecraft-builder/` | Bundled copy of the skill instructions and examples |
-| `locale/{en,zh}.json` | Plugin Manager title and description |
-| `icon.svg` | Plugin icon |
+Edit [skills/minecraft-builder](skills/minecraft-builder/) and reload the plugin. Activation adds the package version and a SHA-256 fingerprint. For a standalone installation, use the same source and point `--dest` at the parent directory for installed skills. A changed or unmanaged installation is preserved unless `--replace` is explicitly requested. Replacement creates a backup.
 
-## Limits
+```shell
+node install-skill.js --fingerprint
+node install-skill.js --dest /path/to/skills
+node install-skill.js --dest /path/to/skills --check
+node --test test.js
+```
 
-- The skill body is read once at activation; edit `SKILL.md` and reload the plugin to pick up
-  changes.
-- The MCP connection is bound to the client that owns the port. One harness row drives one client
-  instance; add another plugin row for a second instance.
-- Capture images are written by the game under `agentcraft-captures/`; the MCP reply carries paths, not
-  image bytes.
+The [Python runner](../../tools/README.md) lives in the repository and is optional. It handles incremental generation, lease renewal, previews, transaction recovery and readback.

@@ -94,10 +94,10 @@ public final class BuilderConfig {
                 .defineInRange("mcpPort", 8765, 1024, 65535);
         MCP_TOKEN = B.comment("访问 token；留空不校验（仅本机可用），填了则客户端需带 Authorization: Bearer <token>")
                 .define("mcpToken", "");
-        MCP_TOOL_TIMEOUT_SECONDS = B.comment("单个 MCP 工具调用最长等待秒数（submit_build 要等世界写完）")
+        MCP_TOOL_TIMEOUT_SECONDS = B.comment("长耗时 MCP 工具的等待秒数，提交完成情况按 commitId 另查")
                 .defineInRange("mcpToolTimeoutSeconds", 120, 10, 1800);
         CLAIM_LEASE_SECONDS = B.comment("多 Agent 选区认领的租约秒数；Agent 要在此期限内 renew_claim 续租，"
-                        + "到期未续租则认领自动释放、空间让给排队者（防止崩掉的 Agent 永久霸占选区）")
+                        + "到期未续租时释放空闲区域，有未完成事务的范围须先核查原提交")
                 .defineInRange("claimLeaseSeconds", 300, 30, 86400);
         GLOBAL_BLOCKS_PER_TICK = B.comment("多 Agent 全服每 tick 写入方块的总预算，在所有提交队列间公平轮转；"
                         + "单 Agent 时仍按 blocksPerTick 写入，Agent 越多越要防止写爆服务端")
@@ -111,15 +111,14 @@ public final class BuilderConfig {
         REQUIRE_SUBREGIONS_MULTIAGENT = B.comment("多 Agent（≥2 个注册 Agent）并行建造时强制划分子区域："
                         + "禁止直接在根区 place_blocks / draw_shape / build_component / replay_intents，"
                         + "必须先 create_region 划出互不重叠的子区并 focus_region 聚焦；根区只作工程总范围。"
-                        + "单次调用传 force=true 可临时绕过（不推荐）。单 Agent / 魔杖路径不受影响")
+                        + "force 不改变认领、边界、禁建区与容量检查。")
                 .define("requireSubregionsMultiAgent", true);
         MAX_LOCAL_VOXELS_PER_AGENT = B.comment("单个 Agent 本地 VoxelWorld 的体素上限；"
                         + "达到后拒绝继续写入，提示先 submit 落盘再清空局部世界")
                 .defineInRange("maxLocalVoxelsPerAgent", 300000, 10000, 4000000);
         MAX_LOADED_WORLD_BLOCKS = B.comment("load_world / read_world / resume(mode=world) 单次载入真实世界的方块上限")
                 .defineInRange("maxLoadedWorldBlocks", 400000, 10000, 4000000);
-        MAX_PENDING_SUBMIT_BLOCKS = B.comment("单个任务待写入队列的背压阈值；超过则 submit_build 返回 throttle=true "
-                        + "与 retryAfterMs，让 Agent 减速而不是无限堆积")
+        MAX_PENDING_SUBMIT_BLOCKS = B.comment("单任务提交容量，超过上限返回 SPLIT_REQUIRED，暂时占用返回 BUSY 和 retryAfterMs")
                 .defineInRange("maxPendingSubmitBlocks", 200000, 1000, 4000000);
         WRITE_BUDGET_MS = B.comment("服务端每 tick 用于写方块的时间预算（毫秒）；超出立即停写，"
                         + "下一 tick 继续，避免 Can't keep up 累积到崩溃")

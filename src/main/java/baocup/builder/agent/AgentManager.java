@@ -13,6 +13,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.function.LongPredicate;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -23,6 +26,7 @@ import baocup.builder.BuilderMod;
 import baocup.builder.item.ExternalBuildWandItem;
 import baocup.builder.item.ItemData;
 import baocup.builder.memory.BuildMemory;
+import baocup.builder.memory.BuildJournal;
 import baocup.builder.memory.BuildRegion;
 import baocup.builder.memory.ForbiddenZone;
 import baocup.builder.memory.MemoryStore;
@@ -42,6 +46,10 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.CrossCollisionBlock;
+import net.minecraft.world.level.block.WallBlock;
+import net.minecraft.world.level.block.StairBlock;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 /**
@@ -56,8 +64,12 @@ public final class AgentManager {
 
     private final Map<String, BuildMemory> memories = new LinkedHashMap<>();
     /** 客户端提交的方块批次队列（外部 Agent 链路）。 */
-    private final Map<String, CommitJob> commitJobs = new LinkedHashMap<>();
-    /** 多 Agent 选区认领板：空间仲裁 + 排队 + 租约，认领与 Agent 数量都不设上限。 */
+    private CommitCoordinator commits;
+    private java.util.concurrent.ExecutorService archiveWorker;
+    private Executor archiveIO;
+    private final java.util.ArrayDeque<ArchiveQuery> archiveQueries = new java.util.ArrayDeque<>();
+    private final ResumePages resumePages = new ResumePages();
+    /** 服务端按维度管理认领与排队。单客户端注册数量由配置限制。 */
     private final ClaimBoard claims = new ClaimBoard();
     private final Map<String, Set<UUID>> watchers = new LinkedHashMap<>();
     private final Map<String, Long> lastOpen = new HashMap<>();
@@ -70,7 +82,17 @@ public final class AgentManager {
     private Path gameDir;
     private int tickCounter;
 
+    private final java.util.function.Function<UUID,ServerPlayer> online;
+    private final java.util.function.BiConsumer<ServerPlayer,net.minecraft.network.protocol.common.custom.CustomPacketPayload> outbound;
+
     private AgentManager() {
+        this(null,PacketDistributor::sendToPlayer);
+    }
+
+    AgentManager(java.util.function.Function<UUID,ServerPlayer> players,
+                 java.util.function.BiConsumer<ServerPlayer,net.minecraft.network.protocol.common.custom.CustomPacketPayload> packets) {
+        this.online = players==null ? id -> server.getPlayerList().getPlayer(id) : players;
+        this.outbound = packets;
     }
 
     public static AgentManager get() {
@@ -78,85 +100,41 @@ public final class AgentManager {
     }
 
     public static void init(MinecraftServer minecraftServer) {
-        AgentManager m = INSTANCE;
-        m.server = minecraftServer;
-        m.gameDir = minecraftServer.getServerDirectory().toAbsolutePath();
-        m.store = new MemoryStore(m.gameDir);
-        m.store.init();
-        m.memories.clear();
-        m.memories.putAll(m.store.loadAll());
-        m.commitJobs.clear();
-        m.claims.clear();
-        m.watchers.clear();
-        m.dirtyStates.clear();
-        m.selections.load(m.store.loadSelections());
-        BlockIndex.get().loadExternal(m.gameDir);
-        m.recoverJournals();
-        BuilderMod.LOGGER.info("[建造] 记忆已从 {} 恢复，共 {} 个建造任务",
-                m.store.root(), m.memories.size());
+        INSTANCE.archiveWorker = java.util.concurrent.Executors.newSingleThreadExecutor(
+                Thread.ofPlatform().daemon().name("agentcraft-archive").factory());
+        INSTANCE.start(minecraftServer,minecraftServer.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT));
+        BlockIndex.get().loadExternal(INSTANCE.gameDir);
         selfCheck();
         // 外部 Agent 的 MCP 接口已下沉到客户端（ClientBuildHost）：每个客户端独立端口，
         // 几何编译 / VoxelWorld / 拍照渲染都在本地，服务端只负责接收方块提交。
         BuilderMod.LOGGER.info("[建造] 外部 Agent 接口在客户端开放，服务端只接收 C2SCommit 方块提交");
     }
 
-    /**
-     * 崩溃恢复：把上次没写完的提交事务从 WAL 重建回写入队列。
-     *
-     * <p>不依赖 Minecraft autosave —— 世界可能已经回滚，但日志里的方块还在。
-     * 消费顺序与写入顺序都按同一个 y 优先 key 排序，所以跳过前 {@code consumed} 条
-     * 就是「还没写进世界的部分」，重建是确定性的。
-     */
-    private void recoverJournals() {
-        var unfinished = baocup.builder.memory.BuildJournal.scan(store.journalDir());
-        if (unfinished.isEmpty()) {
-            return;
-        }
-        for (var recovered : unfinished.values()) {
-            BuildMemory m = memories.get(recovered.taskId);
-            if (m == null) {
-                BuilderMod.LOGGER.warn("[建造] 提交日志 {} 没有对应任务记忆，跳过恢复", recovered.taskId);
-                continue;
-            }
-            m.ensureRegions();
-            CommitJob job = new CommitJob(recovered.taskId, recovered.dimension);
-            job.regionId = recovered.regionId == null || recovered.regionId.isBlank()
-                    ? BuildRegion.ROOT_ID : recovered.regionId;
-            BuildRegion region = m.region(job.regionId);
-            if (region == null || region.bounds() == null) {
-                region = m.activeRegion();
-                job.regionId = region.id;
-            }
-            job.bounds = region.bounds() == null ? null : region.bounds().copy();
-            job.summary = recovered.summary;
-            List<baocup.builder.memory.BuildJournal.Entry> sorted =
-                    new ArrayList<>(recovered.entries);
-            sorted.sort(java.util.Comparator.comparingLong(
-                    e -> commitSortKey(e.x(), e.y(), e.z())));
-            long skip = Math.min(recovered.consumed, sorted.size());
-            for (int i = (int) skip; i < sorted.size(); i++) {
-                var e = sorted.get(i);
-                job.pending.put(commitSortKey(e.x(), e.y(), e.z()),
-                        new CommitBlock(e.x(), e.y(), e.z(), e.state()));
-            }
-            job.total = sorted.size();
-            job.consumed = skip;
-            job.lastCheckpoint = skip;
-            // 客户端崩溃后不一定会重发 last：这里强制收尾，先把已有部分写完并归档，
-            // 剩余缺口由 reconcile 对账补差，而不是无限期挂在队列里。
-            job.last = true;
-            job.recovered = true;
-            job.journal = new baocup.builder.memory.BuildJournal(store.journalDir(), recovered.taskId);
-            job.journal.open(recovered.dimension, job.regionId,
-                    job.bounds == null ? null : job.bounds.toArray(), recovered.summary);
-            commitJobs.put(recovered.taskId, job);
-            m.status = "BUILDING";
-            m.stage = "崩溃恢复 · 补写未完成提交";
-            log(recovered.taskId, "提交", "WARN", "检测到未完成的提交事务：日志共 "
-                    + sorted.size() + " 格，已写入 " + skip + " 格，正在补写剩余 "
-                    + job.pending.size() + " 格（不依赖自动存档）");
-        }
-        BuilderMod.LOGGER.info("[建造] 崩溃恢复：重建 {} 个未完成提交事务", unfinished.size());
+    void start(MinecraftServer minecraftServer, Path worldFolder) {
+        start(minecraftServer, worldFolder, archiveWorker == null ? Runnable::run : archiveWorker);
+    }
+
+    void start(MinecraftServer minecraftServer, Path worldFolder, java.util.concurrent.Executor io) {
+        server = minecraftServer;
+        archiveIO = io;
+        archiveQueries.clear();
+        gameDir = minecraftServer.getServerDirectory().toAbsolutePath();
+        store = new MemoryStore(worldFolder);
+        store.init();
+        memories.clear();
+        memories.putAll(store.loadAll());
+        claims.clear();
+        resumePages.clear();
+        routes.clear();
+        surveys.clear();
+        watchers.clear();
+        dirtyStates.clear();
+        lastOpen.clear();
+        lastSelect.clear();
+        selections.load(store.loadSelections());
+        commits = new CommitCoordinator(memories, store, new CommitEnvironment(), io);
+        commits.recover();
+        BuilderMod.LOGGER.info("[建造] 记忆已从 {} 恢复，共 {} 个建造任务",store.root(),memories.size());
     }
 
     /**
@@ -229,23 +207,22 @@ public final class AgentManager {
 
     public static void shutdown() {
         AgentManager m = INSTANCE;
+        if (m.archiveWorker != null) {
+            m.archiveWorker.close();
+            m.archiveWorker = null;
+        }
         if (m.store != null) {
-            for (BuildMemory memory : m.memories.values()) {
-                m.store.save(memory);
-            }
-            m.store.saveSelections(m.selections.toJson());
-            BuilderMod.LOGGER.info("[建造] 已保存 {} 份记忆与玩家选区", m.memories.size());
+            for (BuildMemory memory : m.memories.values()) m.flushDirty(memory);
+            try { m.store.saveSelections(m.selections.toJson()); }
+            catch (RuntimeException ex) { BuilderMod.LOGGER.error("[建造] 关闭时选区保存失败", ex); }
         }
-        // 正常关服：把每个未完成队列的消费进度写进 WAL，下次启动据此精确续写。
-        // 崩溃走不到这里也没关系 —— 批次本身已经 fsync，最多重放一个 ckpt 间隔。
-        for (CommitJob job : m.commitJobs.values()) {
-            if (job.journal != null) {
-                job.journal.checkpoint(job.consumed);
-                job.journal.close();
-            }
-        }
-        m.commitJobs.clear();
+        m.commits = null;
         m.claims.clear();
+        m.resumePages.clear();
+        m.routes.clear();
+        m.archiveQueries.clear();
+        m.archiveIO = null;
+        m.surveys.clear();
         m.dirtyStates.clear();
         m.server = null;
     }
@@ -263,8 +240,8 @@ public final class AgentManager {
     }
 
 
-    public void setSelection(Player player, Bounds bounds, String dimension) {
-        selections.set(player.getUUID(), bounds, dimension);
+    private void setSelection(Player player, Bounds bounds, String dimension, String taskId) {
+        selections.set(player.getUUID(), bounds, dimension, taskId);
         if (store != null) {
             store.saveSelections(selections.toJson());
         }
@@ -277,13 +254,16 @@ public final class AgentManager {
             return existing;
         }
         BuildMemory m = new BuildMemory();
-        m.taskId = taskId;
+        if (store.damaged(taskId)) throw new IllegalStateException("该任务记录损坏，需要恢复备份");
+        m.taskId = baocup.builder.memory.AtomicFiles.id(taskId);
+        m.worldId = store.worldId();
+        m.projectId = taskId;
         m.linkMode = "external";
         m.ownerUuid = player.getUUID().toString();
         m.ownerName = player.getGameProfile().getName();
         m.dimension = player.serverLevel().dimension().location().toString();
         SelectionStore.Entry selection = selections.get(player.getUUID());
-        // Agent 自建任务不在这里直接载入玩家选区：总根区由客户端 sync 显式带 rootBounds 继承（只读），
+        // 自建代理任务由 registerAgent 从服务端已选项目继承权限，
         // 施工空间再由 claim_bounds 在总根区下认领互不重叠的一级子区，兼顾「一个总根区」与空间隔离。
         if (taskId.startsWith("agent-")) {
             selection = null;
@@ -299,6 +279,75 @@ public final class AgentManager {
                 + (m.hasBounds ? "，自动载入已选范围 " + m.bounds.display() : "，尚未选择范围"));
         saveMemory(m);
         return m;
+    }
+
+    /** 注册时由服务端从玩家持有或最后确认的选区解析项目，不信任客户端提交的 bounds。 */
+    private BuildMemory registerAgent(ServerPlayer player, String task, JsonObject args) {
+        String agent = Json.str(args, "agentId", "");
+        if (agent.isBlank() || !task.matches("[A-Za-z0-9_-]{1,100}")) throw new IllegalArgumentException("代理标识无效");
+        BuildMemory m = memories.get(task);
+        boolean attached = Json.bool(args, "attached", false);
+        if ((m != null || attached) && !authorized(player, task)) throw new IllegalArgumentException("无权访问该任务");
+        if (!attached && !task.startsWith("agent-")) throw new IllegalArgumentException("注册任务标识无效");
+        if (m != null && !m.registeredAgent.isBlank() && !agent.equals(m.registeredAgent)
+                && (commits.busy(task) || claims.byTask(task) != null)) throw new IllegalStateException("任务已被占用");
+        if (!attached) {
+            SelectionStore.Entry selection = selections.get(player.getUUID());
+            String sourceId = Json.str(args, "sourceTaskId", selection == null ? "" : selection.taskId);
+            BuildMemory source = memories.get(sourceId);
+            if (source == null || !source.hasBounds || source.bounds == null || !source.taskId.equals(source.project())
+                    || !authorized(player, sourceId) || sourceId.startsWith("agent-")) {
+                throw new IllegalArgumentException("没有已授权的玩家选区，请先用手杖选定根区");
+            }
+            if (!source.ownerUuid.equals(player.getUUID().toString())) throw new IllegalArgumentException("请选择自己的项目");
+            if (m != null && !m.project().equals(task) && !source.taskId.equals(m.project())) {
+                throw new IllegalStateException("该代理属于另一个项目，请使用独立名称或切回原手杖");
+            }
+            if (m == null) m = createMemory(player, task, "external");
+            m.projectId = source.taskId;
+        }
+        if (m == null) m = createMemory(player, task, "external");
+        refreshSource(m);
+        if (!m.dimension.equals(player.serverLevel().dimension().location().toString())) {
+            throw new IllegalStateException("玩家不在项目维度");
+        }
+        m.registeredAgent = agent;
+        watchers.computeIfAbsent(task, k -> new LinkedHashSet<>()).add(player.getUUID());
+        saveMemory(m);
+        pushState(m, false, player);
+        return m;
+    }
+
+    private void refreshSource(BuildMemory m) {
+        if (m.taskId.equals(m.project())) return;
+        BuildMemory source = memories.get(m.project());
+        if (source == null || !m.ownerUuid.equals(source.ownerUuid)) throw new IllegalStateException("源项目不可用");
+        if (m.permissionVersion().equals(source.permissionVersion())) return;
+        m.dimension = source.dimension;
+        m.hasBounds = source.hasBounds;
+        m.bounds = source.bounds == null ? null : source.bounds.copy();
+        m.permissionRevision = source.permissionRevision;
+        m.forbiddenZones = new ArrayList<>(source.safeForbiddenZones());
+        m.ensureRegions();
+        if (!commits.busy(m.taskId) && m.bounds!=null && m.activeRegion().bounds()!=null
+                && !m.bounds.contains(m.activeRegion().bounds())) m.activeRegionId=BuildRegion.ROOT_ID;
+        m.touch();
+        markDirty(m.taskId);
+    }
+
+    private void refreshDependents(BuildMemory m) {
+        for (BuildMemory dependent : memories.values()) {
+            if (dependent != m && dependent.project().equals(m.taskId)) refreshSource(dependent);
+        }
+    }
+
+    private void flushDirty(BuildMemory m) {
+        if (!m.dirty) return;
+        try { saveMemory(m); }
+        catch (RuntimeException ex) {
+            m.dirty = true;
+            BuilderMod.LOGGER.error("[建造] 保存任务 {} 失败，保留脏标记待重试", m.taskId, ex);
+        }
     }
 
     public void saveMemory(BuildMemory m) {
@@ -317,7 +366,7 @@ public final class AgentManager {
         }
         ServerPlayer player;
         try {
-            player = server.getPlayerList().getPlayer(UUID.fromString(m.ownerUuid));
+            player = online.apply(UUID.fromString(m.ownerUuid));
         } catch (Exception e) {
             return;
         }
@@ -351,7 +400,12 @@ public final class AgentManager {
     }
 
     public List<Placement> loadPlacements(String taskId, int version) {
-        return store == null ? new ArrayList<>() : store.loadPlacements(taskId, version);
+        if (version == 0) return List.of();
+        BuildMemory m = memories.get(taskId);
+        if (store == null || m == null || !store.confirmed(m,version)) {
+            throw new IllegalStateException("该版本尚无经过确认的归档");
+        }
+        return store.loadPlacements(taskId,version,store.archiveHash(m,version));
     }
 
     // ------------------------------------------------------------------
@@ -373,7 +427,7 @@ public final class AgentManager {
         BuilderMod.LOGGER.info("[建造][{}][{}] {}", taskId.substring(0, Math.min(8, taskId.length())), stage, text);
         if (echo && BuilderConfig.ECHO_TO_CHAT.getAsBoolean() && server != null && !m.ownerUuid.isBlank()) {
             try {
-                ServerPlayer player = server.getPlayerList().getPlayer(UUID.fromString(m.ownerUuid));
+                ServerPlayer player = online.apply(UUID.fromString(m.ownerUuid));
                 if (player != null) {
                     player.sendSystemMessage(Component.literal("§b[Agent·" + stage + "] §f" + text));
                 }
@@ -409,9 +463,9 @@ public final class AgentManager {
             ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION,
                     ResourceLocation.parse(dimension));
             ServerLevel level = server.getLevel(key);
-            return level == null ? server.overworld() : level;
+            return level;
         } catch (Exception e) {
-            return server.overworld();
+            return null;
         }
     }
 
@@ -430,6 +484,7 @@ public final class AgentManager {
             return;
         }
         lastOpen.put(key, now);
+        if (!authorized(player,taskId)) return;
         BuildMemory m = createMemory(player, taskId, mode);
         watchers.computeIfAbsent(taskId, k -> new LinkedHashSet<>()).add(player.getUUID());
         log(taskId, "GUI", "INFO", "打开建造面板（任务指针 " + taskId + "，版本 v" + m.version + "）");
@@ -457,9 +512,15 @@ public final class AgentManager {
             BuilderMod.LOGGER.warn("[建造] 状态快照超过协议包上限，按整条跳过最旧 {} 条日志；"
                             + "单条内容未截断，磁盘记忆仍是全量", logOffset);
         }
-        ModPackets.S2CState packet = new ModPackets.S2CState(m.taskId, open, json);
+        // 区域表和禁建范围必须完整传输，不能为满足单包上限删掉权限字段。
+        List<String> chunks = utf8Length(json) <= ModPackets.MAX_JSON ? List.of(json)
+                : chunkByUtf8(json, QUERY_CHUNK_BYTES, QUERY_CHUNK_CHARS);
+        var packets = new ArrayList<ModPackets.S2CState>();
+        for (int i=0; i<chunks.size(); i++) {
+            packets.add(new ModPackets.S2CState(m.taskId, open, chunks.get(i), i, i==chunks.size()-1));
+        }
         if (only != null) {
-            PacketDistributor.sendToPlayer(only, packet);
+            packets.forEach(packet -> outbound.accept(only, packet));
             return;
         }
         Set<UUID> targets = watchers.get(m.taskId);
@@ -467,9 +528,9 @@ public final class AgentManager {
             return;
         }
         for (UUID uuid : targets) {
-            ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+            ServerPlayer player = online.apply(uuid);
             if (player != null) {
-                PacketDistributor.sendToPlayer(player, packet);
+                packets.forEach(packet -> outbound.accept(player, packet));
             }
         }
     }
@@ -486,41 +547,29 @@ public final class AgentManager {
             return;
         }
         String taskId = payload.taskId();
-        if (taskId == null || taskId.isBlank() || taskId.length() > 100) {
+        if (taskId == null || !taskId.matches("[A-Za-z0-9_-]{1,100}")) {
             return;
         }
         BuildMemory m = memories.get(taskId);
         if ("sync".equals(action) || "close".equals(action)) {
-            if (m == null) {
-                m = createMemory(sp, taskId, heldLinkMode(sp));
+            if (!authorized(sp, taskId)) {
+                if (store.damaged(taskId)) sp.sendSystemMessage(Component.literal("§c[建造] 任务档案已隔离，请检查备份"));
+                return;
             }
             if ("close".equals(action)) {
                 Set<UUID> set = watchers.get(taskId);
                 if (set != null) set.remove(sp.getUUID());
                 return;
             }
-            // Agent 注册新任务时继承玩家手杖选定的总根区（对 agent 只读）：客户端在 sync 数据里带
-            // rootBounds。仅当任务尚无根区几何时载入，避免覆盖已建好的区域树。隔离改由互不重叠的
-            // 一级认领子区保证，根区几何始终来自玩家同一个总根区。
-            if (!data.isBlank()) {
-                JsonObject syncArgs = parseObject(data);
-                if (syncArgs.has("rootBounds")) {
-                    try {
-                        Bounds rootBounds = boundsArgument(syncArgs, "rootBounds");
-                        if (!m.hasBounds || m.bounds == null) {
-                            m.resetRegions(rootBounds);
-                            m.dimension = Json.str(syncArgs, "dimension", m.dimension);
-                            saveMemory(m);
-                            log(taskId, "记忆", "INFO", "继承玩家总根区 " + rootBounds.display()
-                                    + "（agent 只读；认领在其下建一级子区）");
-                        }
-                    } catch (Exception e) {
-                        log(taskId, "记忆", "WARN", "继承总根区失败：" + e.getMessage());
-                    }
-                }
+            try {
+                if (m == null) m = createMemory(sp, taskId, heldLinkMode(sp));
+                refreshSource(m);
+                watchers.computeIfAbsent(taskId, k -> new LinkedHashSet<>()).add(sp.getUUID());
+                pushState(m, false, sp);
+            } catch (RuntimeException failure) {
+                BuilderMod.LOGGER.warn("任务同步失败 {}",taskId,failure);
+                sp.sendSystemMessage(Component.literal("§c[建造] 项目暂不可用，请检查档案与来源"));
             }
-            watchers.computeIfAbsent(taskId, k -> new LinkedHashSet<>()).add(sp.getUUID());
-            pushState(m, false, sp);
             return;
         }
         if (!authorized(sp, taskId)) {
@@ -530,6 +579,7 @@ public final class AgentManager {
         if (m == null) {
             m = createMemory(sp, taskId, heldLinkMode(sp));
         }
+        if (!m.project().equals(m.taskId) && Set.of("bounds", "create_forbidden", "delete_forbidden").contains(action)) return;
         try {
             switch (action) {
                 case "bounds" -> applyBounds(sp, m, data);
@@ -595,6 +645,7 @@ public final class AgentManager {
         lastSelect.put(player.getUUID(), now);
 
         String taskId = ItemData.ensureTaskId(stack);
+        if (!authorized(player,taskId)) return;
         BuildMemory m = createMemory(player, taskId, "external");
         ItemData.Data selection = ItemData.get(stack);
         if (!selection.isArmed()) {
@@ -624,6 +675,11 @@ public final class AgentManager {
             return;
         }
         if (selection.selectionMode == ItemData.SelectionMode.ROOT) {
+            if (!canSetRoot(player,m,dimension)) {
+                ItemData.disarm(stack);
+                syncHeldItem(player);
+                return;
+            }
             int[] b = bounds.toArray();
             BlockPos first = new BlockPos(b[0], b[1], b[2]);
             BlockPos second = new BlockPos(b[3], b[4], b[5]);
@@ -632,10 +688,10 @@ public final class AgentManager {
                 ItemData.putPoint(tag, ItemData.P2, second);
                 tag.putString(ItemData.DIM, dimension);
             });
-            setSelection(player, bounds, dimension);
-            m.resetRegions(bounds);
+            setSelection(player, bounds, dimension, m.taskId);
+            updateRoot(m,bounds,dimension);
             m.dimension = dimension;
-            m.blocksPlacedTotal = 0;
+            refreshDependents(m);
             player.sendSystemMessage(Component.literal("§a[建造区] §f" + bounds.display() + "，右键打开外部 Agent 面板"));
         } else {
             JsonObject args = new JsonObject();
@@ -727,17 +783,41 @@ public final class AgentManager {
     }
 
     private boolean authorized(ServerPlayer player, String taskId) {
+        if (taskId == null || !taskId.matches("[A-Za-z0-9_-]{1,100}") || store.damaged(taskId)) return false;
+        BuildMemory memory = memories.get(taskId);
+        if (memory!=null) return memory.ownerUuid.equals(player.getUUID().toString());
         for (InteractionHand hand : InteractionHand.values()) {
             ItemStack stack = player.getItemInHand(hand);
             if (stack.getItem() instanceof ExternalBuildWandItem && taskId.equals(ItemData.taskId(stack))) {
                 return true;
             }
         }
-        BuildMemory m = memories.get(taskId);
-        return m != null && m.ownerUuid.equals(player.getUUID().toString());
+        return false;
+    }
+
+    private boolean canSetRoot(ServerPlayer player, BuildMemory m, String dimension) {
+        boolean busy = memories.values().stream().anyMatch(t -> t.project().equals(m.project()) && commits.busy(t.taskId));
+        boolean otherDimension = !dimension.equals(m.dimension) && memories.values().stream()
+                .anyMatch(t -> t.project().equals(m.project()) && t.version>0);
+        if (busy || otherDimension || !m.taskId.equals(m.project())) {
+            String reason = busy ? "项目还有在途事务，请先核对或处置" : otherDimension
+                    ? "已有历史的项目不能切换维度，请用新手杖创建独立项目" : "仅项目手杖可修改根区";
+            player.sendSystemMessage(Component.literal("§c[建造] "+reason));
+            log(m.taskId,"选区","WARN",reason);
+            return false;
+        }
+        return true;
+    }
+
+    private static void updateRoot(BuildMemory m, Bounds bounds, String dimension) {
+        if (m.hasBounds && m.bounds!=null && dimension.equals(m.dimension)
+                && java.util.Arrays.equals(m.bounds.toArray(),bounds.toArray())) return;
+        m.resetRegions(bounds);
     }
 
     private void applyBounds(ServerPlayer player, BuildMemory m, String data) {
+        String dimension = player.serverLevel().dimension().location().toString();
+        if (!canSetRoot(player,m,dimension)) return;
         JsonObject o;
         try {
             o = Json.GSON.fromJson(data, JsonObject.class);
@@ -756,7 +836,7 @@ public final class AgentManager {
         int[] values = new int[6];
         try {
             for (int i = 0; i < 6; i++) {
-                values[i] = array.get(i).getAsInt();
+                values[i] = Json.exactInteger(array.get(i));
             }
         } catch (Exception e) {
             log(m.taskId, "坐标", "WARN", "坐标必须为整数");
@@ -772,9 +852,11 @@ public final class AgentManager {
         bounds.y1 = Math.max(worldMin, bounds.y1);
         bounds.y2 = Math.min(worldMax, bounds.y2);
         bounds.normalize();
-        m.resetRegions(bounds);
-        m.dimension = player.serverLevel().dimension().location().toString();
-        setSelection(player, bounds, m.dimension);
+        updateRoot(m,bounds,dimension);
+        m.dimension = dimension;
+        setSelection(player, bounds, m.dimension, m.taskId);
+        saveMemory(m);
+        refreshDependents(m);
         // 关键：客户端 MCP 是从物品 NBT 读选区的，只改记忆的话外部 Agent 永远看不到手动输入的范围
         writeBoundsToHeldItem(player, m.taskId, bounds);
         log(m.taskId, "坐标", "INFO", "建造范围已更新为 " + bounds.display() + "（" + m.dimension + "）");
@@ -788,7 +870,7 @@ public final class AgentManager {
         }
         int[] values = new int[6];
         for (int i = 0; i < 6; i++) {
-            values[i] = array.get(i).getAsInt();
+            values[i] = Json.exactInteger(array.get(i));
         }
         return Bounds.fromArray(values);
     }
@@ -812,6 +894,14 @@ public final class AgentManager {
         m.touch();
         saveMemory(m);
         markDirty(m.taskId);
+        refreshDependents(m);
+    }
+
+    private boolean blockedByCommit(BuildMemory m, JsonObject out) {
+        if (!commits.busy(m.taskId)) return false;
+        regionError(m, out, "请先处置在途提交，不可切区或修改施工区域");
+        if (out != null) out.addProperty("code", "BUSY");
+        return true;
     }
 
     private void applyFocusRegion(ServerPlayer player, BuildMemory m, String data) {
@@ -819,6 +909,7 @@ public final class AgentManager {
     }
 
     private void applyFocusRegion(BuildMemory m, String data, JsonObject out) {
+        if (blockedByCommit(m, out)) return;
         JsonObject args = parseObject(data);
         String id = Json.bool(args, "root", false) ? BuildRegion.ROOT_ID : Json.str(args, "id", "");
         if (id.isBlank()) {
@@ -832,7 +923,6 @@ public final class AgentManager {
         }
         String previous = m.activeRegionId;
         m.activeRegionId = region.id;
-        m.status = "IDLE";
         m.stage = "聚焦区域 · " + region.name;
         regionChanged(m);
         if (out != null) {
@@ -841,25 +931,14 @@ public final class AgentManager {
             out.addProperty("previousRegionId", previous);
             out.addProperty("exitedToRoot", BuildRegion.ROOT_ID.equals(region.id));
             out.add("region", Json.GSON.toJsonTree(region));
-            // 上一区的提交队列还没写完时，本区 submit_build 会被「不能混合区域」拒收
-            CommitJob job = commitJobs.get(m.taskId);
-            boolean busy = job != null && !job.pending.isEmpty() && !job.regionId.equals(region.id);
-            out.addProperty("commitBusy", busy);
-            if (busy) {
-                out.addProperty("commitBusyRegionId", job.regionId);
-                out.addProperty("commitBusyPending", job.pending.size());
-                out.addProperty("hint", "上一区还有 " + job.pending.size() + " 格正在写入世界："
-                        + "先用 get_build_status 等到 done，再对本区 submit_build，"
-                        + "否则服务端会因「同一提交队列不能混合区域」拒收");
-            } else {
-                out.addProperty("hint", "已切到 " + region.name + "；需要该区已提交成果时先 resume 分页恢复，"
-                        + "再用 survey_terrain 复核地形后建模");
-            }
+            out.addProperty("commitBusy", commits.busy(m.taskId));
+            out.addProperty("commitBusyPending", commits.remaining(m.taskId));
         }
         log(m.taskId, "区域", "INFO", "已聚焦 " + region.name + " [" + region.id + "]，后续建模只载入该区域");
     }
 
     private void applyCreateRegion(ServerPlayer player, BuildMemory m, String data, JsonObject out) {
+        if (blockedByCommit(m, out)) return;
         JsonObject args = parseObject(data);
         String parentId = Json.str(args, "parentId", m.activeRegionId);
         BuildRegion parent = m.region(parentId);
@@ -901,6 +980,7 @@ public final class AgentManager {
     }
 
     private void applyUpdateRegion(ServerPlayer player, BuildMemory m, String data, JsonObject out, boolean fromAgent) {
+        if (blockedByCommit(m, out)) return;
         JsonObject args = parseObject(data);
         String id = Json.str(args, "id", m.activeRegionId);
         BuildRegion region = m.region(id);
@@ -914,6 +994,9 @@ public final class AgentManager {
                     + "请在认领的一级子区或二级子区内施工");
             return;
         }
+        // 在副本上校验全部字段，避免边界错误时名称、进度已经生效。
+        int regionIndex = m.safeRegions().indexOf(region);
+        region = Json.GSON.fromJson(Json.GSON.toJsonTree(region), BuildRegion.class);
         if (args.has("name")) {
             region.name = cleanText(Json.str(args, "name", ""), region.name, 80);
         }
@@ -957,9 +1040,15 @@ public final class AgentManager {
                     return;
                 }
             }
-            region.setBounds(bounds);
+            if (!java.util.Arrays.equals(region.bounds, bounds.toArray())) {
+                region.confirmedVersion = 0;
+                region.status = BuildRegion.PLANNED;
+                region.progress = 0;
+                region.setBounds(bounds);
+            }
         }
         region.touch();
+        m.safeRegions().set(regionIndex, region);
         regionChanged(m);
         if (out != null) {
             out.add("region", Json.GSON.toJsonTree(region));
@@ -968,6 +1057,7 @@ public final class AgentManager {
     }
 
     private void applyDeleteRegion(ServerPlayer player, BuildMemory m, String data, JsonObject out) {
+        if (blockedByCommit(m, out)) return;
         String id = Json.str(parseObject(data), "id", m.activeRegionId);
         if (BuildRegion.ROOT_ID.equals(id)) {
             regionError(m, out, "根建造区不能删除");
@@ -1034,6 +1124,7 @@ public final class AgentManager {
                 cleanText(Json.str(args, "name", ""), "禁建区 " + (m.safeForbiddenZones().size() + 1), 80), bounds);
         zone.description = cleanText(Json.str(args, "description", ""), "", 2000);
         m.safeForbiddenZones().add(zone);
+        m.permissionRevision++;
         regionChanged(m);
         if (out != null) {
             out.add("zone", Json.GSON.toJsonTree(zone));
@@ -1048,6 +1139,7 @@ public final class AgentManager {
             regionError(m, out, "禁建区不存在：" + id);
             return;
         }
+        m.permissionRevision++;
         regionChanged(m);
         if (out != null) {
             out.addProperty("deleted", true);
@@ -1084,7 +1176,7 @@ public final class AgentManager {
             target = region.bounds();
             name = region.name;
         }
-        net.minecraft.server.level.ServerLevel level = resolveAnyLevel(server, m.dimension);
+        net.minecraft.server.level.ServerLevel level = serverLevel(m.dimension);
         if (level == null) {
             level = player.serverLevel();
         }
@@ -1141,212 +1233,120 @@ public final class AgentManager {
     // 客户端建模提交（外部 Agent：几何 / 渲染在客户端，服务端只写方块）
     // ------------------------------------------------------------------
 
-    private record CommitBlock(int x, int y, int z, String fullState) {
-    }
+    private final class CommitEnvironment implements CommitCoordinator.Environment {
+        @Override public String denied(BuildMemory m, BuildJournal.Open open) {
+            var h = open.header();
+            ServerPlayer player = online.apply(UUID.fromString(open.player()));
+            if (player == null) return "OFFLINE";
+            if (!authorized(player, m.taskId)) return "UNAUTHORIZED";
+            if (!player.serverLevel().dimension().location().toString().equals(h.dimension())) return "WRONG_DIMENSION";
+            BuildMemory source = memories.get(m.project());
+            String denied = WriteAccess.check(m, source, h, open.bounds(), claims.byTask(m.taskId),
+                    System.currentTimeMillis());
+            if (denied != null) return denied;
+            Bounds bounds = Bounds.fromArray(open.bounds());
+            BuildClaim claim = claims.byTask(m.taskId);
+            if (!claims.conflictsFor(m.dimension, bounds, claim == null ? null : claim.id).isEmpty()
+                    || commits.reserved(m.taskId, m.dimension, bounds)) return "REGION_CONFLICT";
+            return null;
+        }
 
-    /** 高风险方块（重力 / 需支撑 / 树叶）的完整状态，归档前用它校验是否被原版规则抹掉。 */
-    private record PlacedBlock(int x, int y, int z,
-                               net.minecraft.world.level.block.state.BlockState state) {
-    }
-
-    /** 按 y 优先排序的坐标 key：保证从下往上写，支撑方块先到位。 */
-    private static long commitSortKey(int x, int y, int z) {
-        return (((long) (y + 64) & 0xFFF) << 52)
-                | (((long) x & 0x3FFFFFF) << 26)
-                | ((long) z & 0x3FFFFFF);
-    }
-
-    /** 一个任务的分批提交队列；全部收到并写完才归档。 */
-    private static final class CommitJob {
-        final String taskId;
-        final String dimension;
-        String regionId = BuildRegion.ROOT_ID;
-        /** TreeMap + y 优先 key：天然按「从下往上」的顺序写入。 */
-        final Map<Long, CommitBlock> pending = new java.util.TreeMap<>();
-        /** 高风险方块清单：归档前逐个校验有没有被原版规则抹掉，普通方块不记录以节省开销。 */
-        final List<PlacedBlock> placed = new ArrayList<>();
-        /** 本次实际写入世界的全部方块：提交完成后并入版本方块图归档，供 resume / 局部预览 / 回滚读取。 */
-        final List<CommitBlock> committed = new ArrayList<>();
-        Bounds bounds;
-        String summary = "";
-        boolean last;
-        int total;
-        /** 实际写入格数 / 状态解析失败 / 区块未加载 / 写入后又消失，用于诊断。 */
-        int written;
-        int failedState;
-        int failedLoaded;
-        int vanished;
-        int forbiddenSkipped;
-        int outsideRegion;
-        String firstRaw = "";
-        String sampleRaw = "";
-        /** 预写日志：批次先落盘再进队列，崩溃后据此重建，不依赖 Minecraft autosave。 */
-        baocup.builder.memory.BuildJournal journal;
-        /** 已从 pending 消费的条数（写入或判定丢弃），与日志 ckpt 对应。 */
-        long consumed;
-        /** 上次写 ckpt 时的 consumed，用来节流 fsync。 */
-        long lastCheckpoint;
-        /** 归档已落盘且日志已关闭：只有此时才算真正 done。 */
-        boolean durable;
-        /** 由崩溃恢复重建的队列，用于在状态里提示需要对账。 */
-        boolean recovered;
-
-        CommitJob(String taskId, String dimension) {
-            this.taskId = taskId;
-            this.dimension = dimension == null || dimension.isBlank()
-                    ? "minecraft:overworld" : dimension;
-        }
-    }
-
-    /** 接收客户端提交的方块批次；只校验任务归属，几何与渲染完全由客户端负责。 */
-    public void applyClientCommit(Player player, ModPackets.C2SCommit payload) {
-        if (server == null || payload == null || !(player instanceof ServerPlayer sp)) {
-            return;
-        }
-        String taskId = payload.taskId();
-        if (taskId == null || taskId.isBlank() || taskId.length() > 100) {
-            return;
-        }
-        BuildMemory m = memories.get(taskId);
-        if (m == null && authorized(sp, taskId)) {
-            m = createMemory(sp, taskId, "external");
-        }
-        if (m == null || !authorized(sp, taskId)) {
-            log(taskId, "提交", "WARN", "非任务所有者或未授权物品提交方块，已拒绝");
-            return;
-        }
-        m.ensureRegions();
-        if (m.bounds == null) {
-            log(taskId, "提交", "WARN", "尚未选择根建造区，已拒绝提交");
-            return;
-        }
-        JsonObject root;
-        try {
-            root = Json.GSON.fromJson(payload.payload(), JsonObject.class);
-        } catch (Exception e) {
-            log(taskId, "提交", "WARN", "提交内容不是合法 JSON：" + e.getMessage());
-            return;
-        }
-        if (root == null) {
-            return;
-        }
-        String requestedRegion = Json.str(root, "regionId", m.activeRegionId);
-        BuildRegion region = m.region(requestedRegion);
-        if (region == null || region.bounds() == null) {
-            log(taskId, "提交", "WARN", "提交区域不存在：" + requestedRegion);
-            return;
-        }
-        // 后端强制分区（与客户端 multiAgentRootBlocked 互为兜底）：≥2 个 ACTIVE 认领即多 Agent 并行，
-        // 禁止直接往根区提交——必须先 claim_bounds/create_region 把子区规划落到服务端区域树并聚焦，
-        // 玩家手杖才能看到子区。绕过客户端守卫的「私下分区」提交在这里被拒。
-        if (BuilderConfig.requireSubregionsMultiAgent()
-                && !Json.bool(root, "force", false)
-                && BuildRegion.ROOT_ID.equals(region.id)
-                && claims.active().size() >= 2) {
-            log(taskId, "提交", "WARN", "多 Agent 并行禁止直接在根区建模，已拒绝提交；"
-                    + "请先 claim_bounds 认领子区（自动建一级子区）或 create_region 划子区并聚焦");
-            notifyCommitRejected(sp, taskId, "partition_required", 0, 0, 0,
-                    "多 Agent 并行必须先划分子区域：先 claim_bounds 认领子区（自动建一级子区并聚焦），"
-                            + "或 create_region 在总根区下划子区并 focus_region 聚焦，再 submit_build。"
-                            + "子区规划必须提交到服务端区域树，玩家才能看到；不能只在本地脚本里私下分区。");
-            return;
-        }
-        // 多 Agent 空间隔离：排队中的认领还没拿到空间，不能写；
-        // 同时兜住任何任务（含手杖任务）写进别人 ACTIVE 认领的情况。
-        BuildClaim ownClaim = claims.byTask(taskId);
-        if (ownClaim != null && !ownClaim.active()) {
-            log(taskId, "提交", "WARN", "认领仍在排队第 " + claims.queuePosition(ownClaim)
-                    + " 位，空间还没轮到本 Agent，已拒绝提交");
-            return;
-        }
-        for (BuildClaim other : claims.active()) {
-            if (!other.taskId.equals(taskId) && other.bounds != null
-                    && other.dimension != null && other.dimension.equals(m.dimension)
-                    && other.bounds.intersects(region.bounds())) {
-                log(taskId, "提交", "WARN", "本区域与 Agent " + other.agentId
-                        + " 的 ACTIVE 认领重叠，已拒绝提交");
-                return;
-            }
-        }
-        // 背压准入：写队列已超容量就拒收这一批并通知客户端稍后重试。宁可慢，不可崩、不可丢。
-        // 客户端 submit_build 会先用 submit_admission 预检，这里是服务端最后一道闸。
-        JsonArray incomingBlocks = root.getAsJsonArray("blocks");
-        int incoming = incomingBlocks == null ? 0 : incomingBlocks.size();
-        CommitJob queued = commitJobs.get(taskId);
-        int pendingNow = queued == null ? 0 : queued.pending.size();
-        int capacity = BuilderConfig.maxPendingSubmitBlocks();
-        if (pendingNow + incoming > capacity) {
-            int retry = retryAfterMs(pendingNow + incoming - capacity);
-            log(taskId, "提交", "WARN", "写队列背压：待写 " + pendingNow + " + 本批 " + incoming
-                    + " 超过上限 " + capacity + "，已拒收；请 " + retry + "ms 后重试");
-            notifyCommitRejected(sp, taskId, "backpressure", pendingNow, capacity, retry);
-            return;
-        }
-        CommitJob job = queued;
-        if (job == null) {
-            job = new CommitJob(taskId, m.dimension == null || m.dimension.isBlank()
-                    ? payload.dimension() : m.dimension);
-            job.regionId = region.id;
-            job.journal = new baocup.builder.memory.BuildJournal(store.journalDir(), taskId);
-            job.journal.open(job.dimension, region.id, region.bounds().toArray(),
-                    Json.str(root, "summary", ""));
-            commitJobs.put(taskId, job);
-        } else if (!job.regionId.equals(region.id)) {
-            log(taskId, "提交", "WARN", "同一提交队列不能混合区域：" + job.regionId + " / " + region.id);
-            return;
-        }
-        job.bounds = region.bounds().copy();
-        if (job.summary.isBlank()) {
-            job.summary = Json.str(root, "summary", "").trim();
-        }
-        JsonArray blocks = root.getAsJsonArray("blocks");
-        List<baocup.builder.memory.BuildJournal.Entry> accepted = new ArrayList<>();
-        if (blocks != null) {
-            for (JsonElement element : blocks) {
-                try {
-                    JsonArray one = element.getAsJsonArray();
-                    if (one.size() < 4) {
-                        continue;
-                    }
-                    int x = one.get(0).getAsInt();
-                    int y = one.get(1).getAsInt();
-                    int z = one.get(2).getAsInt();
-                    String state = one.get(3).getAsString();
-                    if (!region.bounds().contains(x, y, z)) {
-                        job.outsideRegion++;
-                        continue;
-                    }
-                    if (m.forbiddenAt(x, y, z) != null) {
-                        job.forbiddenSkipped++;
-                        continue;
-                    }
-                    if (job.firstRaw.isBlank()) {
-                        job.firstRaw = state;
-                    }
-                    accepted.add(new baocup.builder.memory.BuildJournal.Entry(x, y, z, state));
-                } catch (Exception ignored) {
-                    // 跳过坏条目
+        @Override public CommitCoordinator.World world(String dimension) {
+            ServerLevel level = serverLevel(dimension);
+            if (level == null) return null;
+            return new CommitCoordinator.World() {
+                private final Map<String, net.minecraft.world.level.block.state.BlockState> parsed = new HashMap<>();
+                private final Map<net.minecraft.world.level.block.state.BlockState, String> names = new HashMap<>();
+                private BlockPos pos(CommitProtocol.Entry e) { return new BlockPos(e.x(), e.y(), e.z()); }
+                @Override public String read(CommitProtocol.Entry e) {
+                    BlockPos p = pos(e);
+                    if (level.isOutsideBuildHeight(p) || !level.isLoaded(p)) return null;
+                    return names.computeIfAbsent(level.getBlockState(p), BlockStates::full);
                 }
+                @Override public String target(String state) {
+                    var block = parsed.computeIfAbsent(state, key -> {
+                        var original = BlockStates.parse(key);
+                        // 回滚前镜像中的天然树叶必须保留 persistent=false。
+                        return BlockStates.properties(key).containsKey("persistent")
+                                ? original : BlockIndex.forPlacement(original);
+                    });
+                    return block == null ? null : names.computeIfAbsent(block, BlockStates::full);
+                }
+                @Override public boolean protectedBlock(CommitProtocol.Entry e) {
+                    return level.getBlockEntity(pos(e)) != null;
+                }
+                @Override public boolean hasConnections(CommitProtocol.Entry e) {
+                    Block block = parsed.get(e.state()).getBlock();
+                    return block instanceof CrossCollisionBlock || block instanceof WallBlock || block instanceof StairBlock;
+                }
+                @Override public boolean sameExceptConnections(CommitProtocol.Entry e, String current) {
+                    var original = parsed.get(e.state());
+                    var found = level.getBlockState(pos(e));
+                    if (original.getBlock() != found.getBlock() || !hasConnections(e)) return false;
+                    var allowed = original.getBlock() instanceof StairBlock ? Set.of("shape")
+                            : Set.of("north","south","east","west","up");
+                    for (var property : original.getProperties()) {
+                        if (!allowed.contains(property.getName())
+                                && !original.getValue(property).equals(found.getValue(property))) return false;
+                    }
+                    return true;
+                }
+                @Override public String connected(CommitProtocol.Entry e) {
+                    BlockPos p = pos(e);
+                    for (var direction : net.minecraft.core.Direction.values()) {
+                        if (!level.isLoaded(p.relative(direction))) return null;
+                    }
+                    var state = parsed.get(e.state());
+                    var connected = Block.updateFromNeighbourShapes(state,level,p);
+                    return state.getBlock() == connected.getBlock() ? names.computeIfAbsent(connected,BlockStates::full) : null;
+                }
+                @Override public void write(CommitProtocol.Entry e) {
+                    // 防止更新相邻方块时把未列入差量的门、梯子等一起拆掉。
+                    var block = parsed.computeIfAbsent(e.state(), BlockStates::parse);
+                    level.setBlock(pos(e), block, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+                }
+            };
+        }
+
+        @Override public void notify(String player, JsonObject result) {
+            ServerPlayer sp = online.apply(UUID.fromString(player));
+            String task = Json.str(result, "taskId", "");
+            if (sp != null) receipt(sp, result);
+            markDirty(task);
+            updateItemPointer(memory(task));
+        }
+    }
+
+    private void receipt(ServerPlayer sp, JsonObject result) {
+        result = result.deepCopy();
+        result.addProperty("query", "commit_receipt");
+        sendQueryResult(sp, Json.str(result, "commitId", ""), result);
+    }
+
+    public void applyClientCommit(Player player, ModPackets.C2SCommit packet) {
+        if (!(player instanceof ServerPlayer sp) || server == null || packet == null) return;
+        String task = packet.taskId(), id = packet.commitId();
+        BuildMemory m = memories.get(task);
+        JsonObject out;
+        try {
+            if (m == null || !authorized(sp, task)) {
+                out = CommitCoordinator.failure(task, id, "REJECTED", "PERMISSION_DENIED", "没有该任务的提交权限");
+            } else {
+                var header = Json.GSON.fromJson(packet.header(), CommitProtocol.Header.class);
+                var batch = Json.GSON.fromJson(packet.batch(), CommitProtocol.Batch.class);
+                if (!task.equals(header.taskId()) || !id.equals(header.commitId())) {
+                    throw new IllegalArgumentException("事务标识不一致");
+                }
+                out = commits.receive(m, sp.getUUID().toString(), header, batch,
+                        BuilderConfig.maxPendingSubmitBlocks(), BuilderConfig.SAVE_PLACEMENTS.getAsBoolean());
+                if (out == null) return;
+                markDirty(task);
             }
+        } catch (RuntimeException e) {
+            out = CommitCoordinator.failure(task, id, commits.busy(task) ? "UNKNOWN" : "REJECTED",
+                    "INVALID_PACKET", "提交分片异常 " + e.getMessage());
         }
-        // WAL：先落盘并 fsync，再进内存队列。崩溃在这一批之后任何时刻都能重建。
-        if (job.journal != null) {
-            job.journal.batch(accepted, payload.last());
-        }
-        int received = accepted.size();
-        for (var entry : accepted) {
-            job.pending.put(commitSortKey(entry.x(), entry.y(), entry.z()),
-                    new CommitBlock(entry.x(), entry.y(), entry.z(), entry.state()));
-        }
-        if (job.total == 0 && received > 0) {
-            log(taskId, "提交", "INFO", "首个方块示例：" + job.firstRaw);
-        }
-        job.total += received;
-        if (payload.last()) {
-            job.last = true;
-        }
-        log(taskId, "提交", "INFO", "客户端提交 " + received + " 格（累计 " + job.total
-                + "），服务端排队写入世界");
+        receipt(sp, out);
     }
 
     /** 按全局写入速率估算「超额部分多久能写完」，给客户端一个可用的重试等待。 */
@@ -1368,12 +1368,12 @@ public final class AgentManager {
     private void sendQueryResult(ServerPlayer sp, String requestId, JsonObject out) {
         String json = Json.GSON.toJson(out);
         if (json.length() <= QUERY_CHUNK_CHARS && utf8Length(json) <= QUERY_CHUNK_BYTES) {
-            PacketDistributor.sendToPlayer(sp, new ModPackets.S2CQueryResult(requestId, json, 0, true));
+            outbound.accept(sp, new ModPackets.S2CQueryResult(requestId, json, 0, true));
             return;
         }
         List<String> chunks = chunkByUtf8(json, QUERY_CHUNK_BYTES, QUERY_CHUNK_CHARS);
         for (int i = 0; i < chunks.size(); i++) {
-            PacketDistributor.sendToPlayer(sp,
+            outbound.accept(sp,
                     new ModPackets.S2CQueryResult(requestId, chunks.get(i), i, i == chunks.size() - 1));
         }
     }
@@ -1435,242 +1435,18 @@ public final class AgentManager {
         return chunks;
     }
 
-    /** 服务端拒收提交时主动通知客户端，避免「客户端以为提交了、服务端其实丢了」。 */
-    private void notifyCommitRejected(ServerPlayer sp, String taskId, String reason,
-                                      int pending, int capacity, int retry) {
-        notifyCommitRejected(sp, taskId, reason, pending, capacity, retry, "");
-    }
-
-    private void notifyCommitRejected(ServerPlayer sp, String taskId, String reason,
-                                      int pending, int capacity, int retry, String hint) {
-        JsonObject o = new JsonObject();
-        o.addProperty("query", "commit_rejected");
-        o.addProperty("taskId", taskId);
-        o.addProperty("reason", reason);
-        o.addProperty("pendingBlocks", pending);
-        o.addProperty("capacity", capacity);
-        o.addProperty("retryAfterMs", retry);
-        if (hint != null && !hint.isBlank()) {
-            o.addProperty("hint", hint);
-        }
-        sendQueryResult(sp, taskId, o);
-    }
-
-    /**
-     * 提交准入预检：客户端在真正发方块前先问一次「现在能不能提交」。
-     * 返回待写量 / 容量 / 上一批是否落盘，让客户端把「小步频繁提交」节奏对齐到服务端写入能力。
-     */
-    private void querySubmitAdmission(ServerPlayer sp, BuildMemory m, String payload, JsonObject out) {
+    private void querySubmitAdmission(ServerPlayer player, BuildMemory m, String payload, JsonObject out) {
         JsonObject args = parseObject(payload);
-        CommitJob job = commitJobs.get(m.taskId);
-        int pending = job == null ? 0 : job.pending.size();
+        int pending = commits.remaining(m.taskId);
         int capacity = BuilderConfig.maxPendingSubmitBlocks();
-        int blocks = Math.max(0, Json.integer(args, "requestedBlocks", Json.integer(args, "blocks", 0)));
-        boolean allowed = pending + blocks <= capacity;
-        out.addProperty("allowed", allowed);
-        out.addProperty("pendingBlocks", pending);
-        out.addProperty("capacity", capacity);
-        out.addProperty("requestedBlocks", blocks);
-        out.addProperty("retryAfterMs", allowed ? 0 : retryAfterMs(pending + blocks - capacity));
-        if (job != null) {
-            JsonObject previous = new JsonObject();
-            previous.addProperty("version", m.version);
-            previous.addProperty("durable", job.durable);
-            previous.addProperty("last", job.last);
-            previous.addProperty("written", job.written);
-            previous.addProperty("total", job.total);
-            out.add("previousSubmit", previous);
-        }
-        if (!allowed) {
-            out.addProperty("reason", "写队列待写 " + pending + " + 本次 " + blocks
-                    + " 超过上限 " + capacity + "；请等待写入消化或减小单次提交量");
-        }
+        int blocks = Json.integer(args, "requestedBlocks", Json.integer(args, "blocks", 0));
+        CommitProtocol.admission(blocks, pending, capacity, commits.busy(m.taskId),
+                retryAfterMs(Math.max(0, pending + blocks - capacity))).entrySet()
+                .forEach(e -> out.add(e.getKey(), e.getValue()));
+        out.addProperty("version", m.version);
+        out.addProperty("permissionVersion", m.permissionVersion());
+        out.addProperty("archiveEnabled", BuilderConfig.SAVE_PLACEMENTS.getAsBoolean());
     }
-
-    private void tickClientCommits(MinecraftServer currentServer) {
-        if (commitJobs.isEmpty()) {
-            return;
-        }
-        // 多 Agent 公平排队：每个有活的队列都分到一份预算，总量受全局上限约束。
-        // 单 Agent 时 share == blocksPerTick，行为与原来完全一致；Agent 越多每份越小，
-        // 但人人有份，不会饿死后来者，也不会 N 个 Agent 各写满预算把服务端写爆。
-        int waiting = 0;
-        for (CommitJob job : commitJobs.values()) {
-            if (!job.pending.isEmpty()) {
-                waiting++;
-            }
-        }
-        int perTask = Math.max(16, BuilderConfig.BLOCKS_PER_TICK.getAsInt());
-        int share = Math.max(16, Math.min(perTask,
-                BuilderConfig.globalBlocksPerTick() / Math.max(1, waiting)));
-        // 每 tick 写入时间预算：超时就停，剩余队列下一 tick 继续。宁可慢，不可崩。
-        long deadline = System.nanoTime() + Math.max(1, BuilderConfig.writeBudgetMs()) * 1_000_000L;
-        Iterator<Map.Entry<String, CommitJob>> iterator = commitJobs.entrySet().iterator();
-        while (iterator.hasNext()) {
-            CommitJob job = iterator.next().getValue();
-            var level = resolveAnyLevel(currentServer, job.dimension);
-            if (level == null) {
-                continue;
-            }
-            int budget = share;
-            int processed = 0;
-            List<Long> done = new ArrayList<>();
-            BuildMemory memory = memories.get(job.taskId);
-            BuildRegion region = memory == null ? null : memory.region(job.regionId);
-            Bounds authoritativeBounds = region == null ? null : region.bounds();
-            for (Map.Entry<Long, CommitBlock> entry : job.pending.entrySet()) {
-                if (processed >= budget) {
-                    break;
-                }
-                if ((processed & 63) == 0 && System.nanoTime() > deadline) {
-                    break;
-                }
-                CommitBlock block = entry.getValue();
-                BlockPos pos = new BlockPos(block.x(), block.y(), block.z());
-                if (memory != null && memory.forbiddenAt(block.x(), block.y(), block.z()) != null) {
-                    job.forbiddenSkipped++;
-                    done.add(entry.getKey());
-                    processed++;
-                    continue;
-                }
-                if (authoritativeBounds == null || !authoritativeBounds.contains(block.x(), block.y(), block.z())) {
-                    job.outsideRegion++;
-                    done.add(entry.getKey());
-                    processed++;
-                    continue;
-                }
-                var state = BlockIndex.toState(block.fullState());
-                if (state == null) {
-                    int bracket = block.fullState().indexOf('[');
-                    String base = bracket > 0 ? block.fullState().substring(0, bracket)
-                            : block.fullState();
-                    state = BlockIndex.toState(base);
-                }
-                if (state == null) {
-                    // 状态字符串解析不出来：记进统计，绝不能静默丢掉
-                    job.failedState++;
-                    if (job.sampleRaw.isBlank()) {
-                        job.sampleRaw = block.fullState();
-                    }
-                    done.add(entry.getKey());
-                    processed++;
-                    continue;
-                }
-                if (pos.getY() < level.getMinBuildHeight() || pos.getY() >= level.getMaxBuildHeight()) {
-                    job.failedState++;
-                    if (job.sampleRaw.isBlank()) {
-                        job.sampleRaw = block.fullState() + " @y=" + block.y() + "（超出世界高度）";
-                    }
-                    done.add(entry.getKey());
-                    processed++;
-                    continue;
-                }
-                if (!level.isLoaded(pos)) {
-                    level.getChunk(block.x() >> 4, block.z() >> 4);
-                }
-                if (!level.isLoaded(pos)) {
-                    // 区块仍未加载：留在队列里下一 tick 重试，不能算作已写入
-                    job.failedLoaded++;
-                    processed++;
-                    continue;
-                }
-                // 放置修正：树叶锁成 persistent，否则会按到原木的距离随机衰减消失
-                state = BlockIndex.forPlacement(state);
-                // flag=2 只同步客户端、不触发邻居更新：避免悬空方块被原版物理规则当场破坏；
-                // 重力方块再取消掉落调度，否则它下一 tick 就变成实体，世界与渲染不一致
-                level.setBlock(pos, state, 2);
-                // 只登记高风险方块：重力 / 当前位置撑不住 / 树叶 / 随机刻会自己变化
-                // （冰与雪融化、珊瑚离水变死珊瑚、耕地退化、草方块蔓延……）
-                boolean risky = BlockIndex.isGravity(state) || !state.canSurvive(level, pos)
-                        || state.hasProperty(net.minecraft.world.level.block.LeavesBlock.PERSISTENT)
-                        || state.isRandomlyTicking();
-                if (risky) {
-                    job.placed.add(new PlacedBlock(block.x(), block.y(), block.z(), state));
-                }
-                job.written++;
-                job.committed.add(block);
-                done.add(entry.getKey());
-                processed++;
-            }
-            for (Long key : done) {
-                job.pending.remove(key);
-            }
-            job.consumed += done.size();
-            // 每消费 4096 条或队列清空时写一次 ckpt：恢复时据此跳过已写入的前缀。
-            if (job.journal != null && (job.pending.isEmpty()
-                    || job.consumed - job.lastCheckpoint >= 4096)) {
-                job.journal.checkpoint(job.consumed);
-                job.lastCheckpoint = job.consumed;
-            }
-            if (job.last && job.pending.isEmpty()) {
-                verifyPlacements(job, level);
-                finishCommitJob(job);
-                iterator.remove();
-            }
-            if (System.nanoTime() > deadline) {
-                // 本 tick 时间预算用尽：当前任务已收尾（ckpt/归档），其余任务下一 tick 再写。
-                break;
-            }
-        }
-    }
-
-    /**
-     * 归档前校验：重力方块、撑不住的支撑件、树叶都可能被原版规则改掉。
-     * 逐个核对，丢了就按原状态补写一次；仍然不在的计入 vanished 并写日志，
-     * 这样「渲染里有、世界里没有」的差异会被发现，而不是静默存在。
-     */
-    private void verifyPlacements(CommitJob job,
-                                  net.minecraft.server.level.ServerLevel level) {
-        if (job.placed.isEmpty()) {
-            return;
-        }
-        int restored = 0;
-        List<String> missing = new ArrayList<>();
-        Map<String, Integer> restoredByBlock = new java.util.HashMap<>();
-        for (PlacedBlock entry : job.placed) {
-            BlockPos pos = new BlockPos(entry.x(), entry.y(), entry.z());
-            if (!level.isLoaded(pos)) {
-                continue;
-            }
-            if (level.getBlockState(pos).getBlock() == entry.state().getBlock()) {
-                continue;
-            }
-            String blockId = String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
-                    .getKey(entry.state().getBlock()));
-            level.setBlock(pos, entry.state(), 2);
-            if (level.getBlockState(pos).getBlock() == entry.state().getBlock()) {
-                restored++;
-                restoredByBlock.merge(blockId, 1, Integer::sum);
-            } else {
-                job.vanished++;
-                if (missing.size() < 5) {
-                    missing.add("(" + entry.x() + "," + entry.y() + "," + entry.z() + ") "
-                            + blockId);
-                }
-            }
-        }
-        if (restored > 0 || job.vanished > 0) {
-            StringBuilder detail = new StringBuilder("归档前校验：补写 ")
-                    .append(restored).append(" 格");
-            if (!restoredByBlock.isEmpty()) {
-                detail.append("，Top 方块=");
-                restoredByBlock.entrySet().stream()
-                        .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
-                        .limit(5)
-                        .forEach(e -> detail.append(e.getKey()).append('×')
-                                .append(e.getValue()).append(' '));
-            }
-            detail.append("，仍缺失 ").append(job.vanished).append(" 格");
-            if (!missing.isEmpty()) {
-                detail.append("，示例 ").append(String.join("、", missing));
-            }
-            log(job.taskId, "提交", job.vanished > 0 ? "WARN" : "INFO", detail.toString());
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // 客户端世界查询：read_world / get_build_status / resume
-    // ------------------------------------------------------------------
 
     /** 客户端查询真实世界与提交状态；结果单独回给发起者，不广播。 */
     public void applyClientQuery(Player player, ModPackets.C2SQuery payload) {
@@ -1683,30 +1459,125 @@ public final class AgentManager {
         out.addProperty("requestId", requestId);
         out.addProperty("query", payload.query());
         out.addProperty("taskId", taskId);
+        if (taskId==null || !taskId.matches("[A-Za-z0-9_-]{1,100}")) {
+            out.addProperty("error","无效任务标识");
+            out.addProperty("code","INVALID_ARGUMENT");
+            sendQueryResult(sp,requestId,out);
+            return;
+        }
+        if ("session_info".equals(payload.query()) && "session".equals(taskId)) {
+            out.addProperty("worldId", store.worldId());
+            out.addProperty("playerId", sp.getUUID().toString());
+            sendQueryResult(sp, requestId, out);
+            return;
+        }
+        if ("register_agent".equals(payload.query())) {
+            try {
+                BuildMemory agent = registerAgent(sp, taskId, parseObject(payload.payload()));
+                out.addProperty("projectId", agent.project());
+                out.addProperty("worldId", agent.worldId);
+                out.addProperty("inheritedRoot", agent.hasBounds);
+                if (agent.bounds != null) out.add("rootBounds", Json.GSON.toJsonTree(agent.bounds.toArray()));
+            } catch (RuntimeException ex) {
+                out.addProperty("error", ex.getMessage());
+                out.addProperty("code", "PERMISSION_DENIED");
+            }
+            sendQueryResult(sp, requestId, out);
+            return;
+        }
         BuildMemory m = memories.get(taskId);
         if (m == null && authorized(sp, taskId)) {
             m = createMemory(sp, taskId, "external");
         }
         if (m == null || !authorized(sp, taskId)) {
             out.addProperty("error", "没有该任务的访问权限");
+            out.addProperty("code", "PERMISSION_DENIED");
             sendQueryResult(sp, requestId, out);
             return;
         }
         m.ensureRegions();
         try {
+            refreshSource(m);
+            String query = payload.query();
+            if (!m.registeredAgent.isBlank() && !m.registeredAgent.equals(Json.str(parseObject(payload.payload()),"agentId",""))) {
+                throw new IllegalArgumentException("代理标识与已注册任务不符");
+            }
+            if (!m.dimension.equals(sp.serverLevel().dimension().location().toString())
+                    && !Set.of("get_build_status", "list_versions", "list_regions", "release_claim",
+                    "resolve_commit", "list_claims").contains(query)) throw new IllegalArgumentException("玩家不在项目维度");
+            if ((!m.project().equals(taskId) || !m.registeredAgent.isBlank())
+                    && (query.equals("create_forbidden") || query.equals("delete_forbidden"))) {
+                throw new IllegalArgumentException("代理不得修改源项目禁建区");
+            }
+            if (archiveQueries.size() >= 8 && Set.of("review_build","reconcile","resume","revert","preview_index").contains(query)) {
+                out.addProperty("code","BUSY");
+                out.addProperty("retryAfterMs",500);
+                throw new IllegalStateException("归档查询队列已满，请稍后重试");
+            }
+            if (commits.busy(taskId) && query.equals("release_claim")) {
+                throw new IllegalArgumentException("请先处置在途提交，不可释放或修改范围");
+            }
+            out.addProperty("worldId", m.worldId);
+            out.addProperty("projectId", m.project());
+            out.addProperty("permissionVersion", m.permissionVersion());
             switch (payload.query()) {
                 case "read_world" -> queryReadWorld(sp, m, payload.payload(), out);
-                case "survey_terrain" -> querySurveyTerrain(sp, m, payload.payload(), out);
-                case "ground_columns" -> queryGroundColumns(sp, m, payload.payload(), out);
+                case "preview_index" -> {
+                    if (queryPreviewIndex(sp,m,parseObject(payload.payload()),out)) return;
+                }
+                case "survey_terrain", "ground_columns" -> {
+                    if (m.bounds == null || surveys.size() >= 8) throw new IllegalStateException("没有根区或勘测队列已满");
+                    JsonObject args = parseObject(payload.payload());
+                    Bounds fallback = Json.bool(args, "root", false) ? m.bounds : regionFilter(m, args);
+                    Bounds box = TerrainSurvey.resolve(m.bounds, fallback, args);
+                    out.addProperty("version", m.version);
+                    var scan = new TerrainSurvey.Job(sp.serverLevel(), box, args, out, query.equals("ground_columns"));
+                    surveys.addLast(new SurveyQuery(sp.getUUID(), requestId, taskId, m.permissionVersion(), m.version, scan, out));
+                    return;
+                }
                 case "load_world" -> queryLoadWorld(sp, m, payload.payload(), out);
                 case "submit_admission" -> querySubmitAdmission(sp, m, payload.payload(), out);
-                case "review_build" -> queryReviewBuild(sp, m, payload.payload(), out);
-                case "get_build_status" -> queryBuildStatus(taskId, out);
-                case "resume" -> queryResume(sp, taskId, payload.payload(), out);
-                case "reconcile" -> queryReconcile(sp, m, payload.payload(), out);
+                case "review_build", "set_project_plan" -> {
+                    queryReviewBuild(sp,m,payload.payload(),out,query.equals("set_project_plan"));
+                    if (query.equals("review_build")) return;
+                }
+                case "check_access" -> {
+                    if (m.bounds == null || routes.size() >= 16) throw new IllegalStateException("无范围或通行检查队列已满");
+                    JsonObject args = parseObject(payload.payload());
+                    if (Json.integer(args, "version", m.version) != m.version) throw new IllegalArgumentException("版本已变化");
+                    var heads = projectHeads(m);
+                    if (heads.values().stream().anyMatch(ProjectHead::writing)) {
+                        out.addProperty("code","BUSY");
+                        out.addProperty("retryAfterMs",500);
+                        throw new IllegalStateException("项目仍有在途写入，通行结果暂不可确认");
+                    }
+                    routes.addLast(new RouteQuery(sp.getUUID(), requestId, taskId, m.permissionVersion(), m.version, heads,
+                            new Walkability(sp.serverLevel(), m.bounds, Map.of(), args), out));
+                    return;
+                }
+                case "get_build_status" -> queryBuildStatus(m, payload.payload(), out);
+                case "resolve_commit" -> {
+                    JsonObject args = parseObject(payload.payload());
+                    commits.resolve(m, Json.str(args, "commitId", ""), Json.str(args, "action", ""))
+                            .entrySet().forEach(e -> out.add(e.getKey(), e.getValue()));
+                }
+                case "resume" -> {
+                    queryResume(sp,taskId,payload.payload(),out);
+                    return;
+                }
+                case "reconcile" -> {
+                    queryReconcile(sp,m,payload.payload(),out);
+                    return;
+                }
                 case "list_versions" -> queryListVersions(taskId, out);
-                case "revert" -> queryRevert(taskId, payload.payload(), out);
+                case "revert" -> {
+                    queryRevert(sp,m,payload.payload(),out);
+                    return;
+                }
                 case "list_regions" -> {
+                    BuildMemory project = memories.get(m.project());
+                    out.addProperty("planId", project == null || project.reviewPlan == null
+                            ? "" : Json.str(project.reviewPlan,"planId",""));
                     out.add("regions", Json.GSON.toJsonTree(m.safeRegions()));
                     out.addProperty("total", m.safeRegions().size());
                     out.addProperty("activeRegionId", m.activeRegionId);
@@ -1754,7 +1625,7 @@ public final class AgentManager {
     private void queryClaimBounds(ServerPlayer player, BuildMemory m, String payload, JsonObject out) {
         JsonObject args = parseObject(payload);
         String agentId = Json.str(args, "agentId", "");
-        if (agentId.isBlank()) {
+        if (agentId.isBlank() || !agentId.equals(m.registeredAgent)) {
             out.addProperty("error", "claim_bounds 需要 agentId（先调用 agent_register 取得）");
             return;
         }
@@ -1788,8 +1659,17 @@ public final class AgentManager {
                     + " 内（根区由玩家设定，agent 不能修改）");
             return;
         }
+        if (commits.reserved(m.taskId, dimension, bounds)) {
+            out.addProperty("error", "范围内有其它任务的未完成提交");
+            return;
+        }
+        String reservedId = commits.reservedClaim(m.taskId, bounds);
+        if (commits.busy(m.taskId) && reservedId.isBlank()) {
+            out.addProperty("error", "当前任务仍有提交，只能恢复原租约范围");
+            return;
+        }
         long now = System.currentTimeMillis();
-        long ttl = Math.max(30, Json.integer(args, "leaseSeconds", BuilderConfig.claimLeaseSeconds())) * 1000L;
+        long ttl = Math.clamp(Json.integer(args, "leaseSeconds", BuilderConfig.claimLeaseSeconds()),30,86400) * 1000L;
         ClaimBoard.Outcome outcome = claims.claim(agentId, Json.str(args, "agentName", ""),
                 m.taskId, dimension, bounds, ttl, Json.bool(args, "wait", false), now);
         if (outcome.claim == null) {
@@ -1798,6 +1678,7 @@ public final class AgentManager {
             return;
         }
         BuildClaim claim = outcome.claim;
+        if (!reservedId.isBlank()) claims.restoreId(claim, reservedId);
         // 认领成功（含排队）后在总根区下创建/复用一级子区（L1）并聚焦，根区保持不变。
         // 幂等：同一几何范围重复认领（重启重认领 / 续租）复用已有子区，不重复创建、不清空区域树。
         BuildRegion claimRegion = null;
@@ -1816,7 +1697,7 @@ public final class AgentManager {
             m.safeRegions().add(claimRegion);
             regionCreated = true;
         }
-        m.activeRegionId = claimRegion.id;
+        if (!commits.busy(m.taskId) && !Json.bool(args, "preserveFocus", false)) m.activeRegionId = claimRegion.id;
         m.dimension = dimension;
         saveMemory(m);
         markDirty(m.taskId);
@@ -1832,7 +1713,7 @@ public final class AgentManager {
         out.addProperty("leaseSeconds", ttl / 1000);
         out.add("bounds", Json.GSON.toJsonTree(bounds.toArray()));
         out.addProperty("regionId", claimRegion.id);
-        out.addProperty("activeRegionId", claimRegion.id);
+        out.addProperty("activeRegionId", m.activeRegionId);
         out.addProperty("regionCreated", regionCreated);
         out.add("rootBounds", Json.GSON.toJsonTree(m.bounds.toArray()));
         out.add("conflicts", claimsJson(outcome.conflicts, now));
@@ -1855,7 +1736,12 @@ public final class AgentManager {
         List<BuildClaim> promoted = new ArrayList<>();
         BuildClaim released = claims.release(Json.str(args, "claimId", ""), m.taskId,
                 Json.str(args, "reason", "released"), now, promoted);
+        if (Json.bool(args, "leaving", false) && claims.byTask(m.taskId) == null) {
+            m.registeredAgent = "";
+            saveMemory(m);
+        }
         if (released == null) {
+            if (claims.byTask(m.taskId) != null) throw new IllegalArgumentException("认领标识不匹配");
             out.addProperty("released", false);
             out.addProperty("hint", "本任务没有认领记录（可能已释放或租约到期被回收）");
             return;
@@ -1872,7 +1758,7 @@ public final class AgentManager {
     private void queryRenewClaim(BuildMemory m, String payload, JsonObject out) {
         JsonObject args = parseObject(payload);
         long now = System.currentTimeMillis();
-        long ttl = Math.max(30, Json.integer(args, "leaseSeconds", BuilderConfig.claimLeaseSeconds())) * 1000L;
+        long ttl = Math.clamp(Json.integer(args, "leaseSeconds", BuilderConfig.claimLeaseSeconds()),30,86400) * 1000L;
         BuildClaim claim = claims.renew(Json.str(args, "claimId", ""), m.taskId, ttl, now);
         if (claim == null) {
             out.addProperty("error", "没有可续租的认领：可能租约已到期被回收，请重新 claim_bounds");
@@ -1910,396 +1796,170 @@ public final class AgentManager {
         return array;
     }
 
-    /** 分页扫描选区全部或局部真实地形；单次工作量有限，但整个选区没有体积上限。 */
-    /**
-     * 主 Agent 验收：跨区检查邻区衔接 / 错位 / 建造质量。数据源是各任务归档的建造方块（无地形噪声），
-     * 按 ACTIVE 认领逐区载入，再对相邻认领做接缝分析（X/Z 缝比高度轮廓、Y 缝比 footprint），
-     * 回报 gap / heightMismatch 数量与可修坐标，供主 Agent 派单修复或亲自补缝。
-     */
-    private void queryReviewBuild(ServerPlayer sp, BuildMemory m, String payload, JsonObject out) {
+    /** 工作线程只接触固定版本的文件。权限、进度与方块读取始终在服务器线程完成。 */
+    private CompletableFuture<List<Placement>> loadAsync(BuildMemory task, int version) {
+        if (version == 0) return CompletableFuture.completedFuture(List.of());
+        String id = task.taskId, hash = store.archiveHash(task,version);
+        if (hash.isEmpty()) throw new IllegalStateException("未确认的归档版本");
+        MemoryStore storage = store;
+        return CompletableFuture.supplyAsync(() -> storage.loadPlacements(id,version,hash),archiveIO);
+    }
+
+    private record ArchiveQuery(ServerPlayer player, String task, String permission, String agent, int head,
+                                String active, JsonObject result, LongPredicate work) {}
+
+    private void enqueueArchive(ServerPlayer player, BuildMemory task, JsonObject out, LongPredicate work) {
+        archiveQueries.addLast(new ArchiveQuery(player,task.taskId,task.permissionVersion(),task.registeredAgent,
+                task.version,task.activeRegionId,out,work));
+    }
+
+    private void tickArchives() {
+        if (archiveQueries.isEmpty()) return;
+        ArchiveQuery job = archiveQueries.removeFirst();
+        ServerPlayer player = job.player();
+        if (online.apply(player.getUUID()) != player) return;
+        JsonObject out = job.result();
+        BuildMemory task = memories.get(job.task());
+        long started = System.nanoTime();
+        boolean finished = true;
+        try {
+            if (task==null || !authorized(player,job.task()) || task.version!=job.head()
+                    || !task.registeredAgent.equals(job.agent()) || !task.activeRegionId.equals(job.active())
+                    || !task.permissionVersion().equals(job.permission()) || commits.busy(task.taskId)
+                    || !task.dimension.equals(player.serverLevel().dimension().location().toString())) {
+                throw new IllegalStateException("归档查询期间身份、维度、权限、区域或版本变化");
+            }
+            finished = job.work().test(started + 3_000_000L);
+        } catch (RuntimeException ex) {
+            out.addProperty("error",ex.getMessage()==null ? ex.toString() : ex.getMessage());
+            out.addProperty("code",ex instanceof java.util.concurrent.CompletionException ? "ARCHIVE_ERROR" : "INCOMPLETE");
+            out.addProperty("result","INCOMPLETE");
+            out.addProperty("pass",false);
+        }
+        long elapsed = (System.nanoTime()-started)/1000;
+        out.addProperty("tickMicros",Json.lng(out,"tickMicros",0)+elapsed);
+        out.addProperty("peakTickMicros",Math.max(Json.lng(out,"peakTickMicros",0),elapsed));
+        if (!finished) archiveQueries.addLast(job);
+        else sendQueryResult(player,Json.str(out,"requestId",""),out);
+    }
+
+    private ProjectReview.Reader reviewReader(ServerPlayer sp, BuildMemory project) {
+        return new ProjectReview.Reader() {
+            @Override public BuildMemory task(String id) { return memories.get(id); }
+            @Override public List<Placement> archive(BuildMemory task) {
+                if (commits.busy(task.taskId) || !store.confirmed(task, task.version)) return null;
+                return loadPlacements(task.taskId, task.version);
+            }
+            @Override public CompletableFuture<Map<String,List<Placement>>> regions(BuildMemory task) {
+                if (commits.busy(task.taskId) || !store.confirmed(task, task.version)) {
+                    return CompletableFuture.completedFuture(Map.of());
+                }
+                return loadAsync(task,task.version).thenApplyAsync(ProjectReview::group,archiveIO);
+            }
+            @Override public String actual(Placement p) { return AgentManager.actual(sp.serverLevel(), p); }
+            @Override public StructureCheck.Probe support() { return StructureCheck.live(sp.serverLevel()); }
+            @Override public String crossing(int[] from, int[] to, int step) {
+                return Walkability.crossing(sp.serverLevel(), project.bounds, from, to, step);
+            }
+        };
+    }
+
+    private void queryReviewBuild(ServerPlayer sp, BuildMemory m, String payload, JsonObject out, boolean configure) {
+        BuildMemory project = memories.get(m.project());
+        if (project == null || !authorized(sp, project.taskId)) throw new IllegalArgumentException("无法访问源项目");
         JsonObject args = parseObject(payload);
-        String dimension = sp.serverLevel().dimension().location().toString();
-        int gap = Math.max(0, Math.min(8, Json.integer(args, "gap", 1)));
-        int maxSamples = Math.max(16, Math.min(4000, Json.integer(args, "maxSamples", 600)));
-        int scanBudget = Math.max(10000, Math.min(2000000, Json.integer(args, "scanBudget", 400000)));
-        List<BuildClaim> active = new ArrayList<>();
-        for (BuildClaim c : claims.active()) {
-            if (c.bounds != null && dimension.equals(c.dimension)) {
-                active.add(c);
-            }
+        if (!project.taskId.equals(Json.str(args, "projectId", project.taskId))) {
+            throw new IllegalArgumentException("项目标识不一致");
         }
-        out.addProperty("dimension", dimension);
-        out.addProperty("activeClaims", active.size());
-        List<ReviewRegion> regions = new ArrayList<>();
-        int scanned = 0;
-        boolean budgetHit = false;
-        for (BuildClaim c : active) {
-            ReviewRegion r = new ReviewRegion();
-            r.claim = c;
-            BuildMemory mem = memories.get(c.taskId);
-            r.version = mem == null ? 0 : mem.version;
-            if (r.version > 0) {
-                for (Placement p : loadPlacements(c.taskId, r.version)) {
-                    if (scanned >= scanBudget) {
-                        budgetHit = true;
-                        break;
-                    }
-                    scanned++;
-                    if (p == null || p.block == null || "minecraft:air".equals(p.block)
-                            || p.isEntity() || p.isEntityRemoval() || !c.bounds.contains(p.x, p.y, p.z)) {
-                        continue;
-                    }
-                    r.blocks.put(VoxelWorld.key(p.x, p.y, p.z), p);
-                    long ck = columnKey(p.x, p.z);
-                    r.colTop.merge(ck, p.y, Math::max);
-                    r.colBottom.merge(ck, p.y, Math::min);
-                    r.occupied = r.occupied == null ? new Bounds(p.x, p.y, p.z, p.x, p.y, p.z)
-                            : new Bounds(Math.min(r.occupied.x1, p.x), Math.min(r.occupied.y1, p.y),
-                                    Math.min(r.occupied.z1, p.z), Math.max(r.occupied.x2, p.x),
-                                    Math.max(r.occupied.y2, p.y), Math.max(r.occupied.z2, p.z));
-                }
-            }
-            regionQuality(r);
-            regions.add(r);
-            if (budgetHit) {
-                break;
-            }
-        }
-        out.addProperty("scannedPlacements", scanned);
-        out.addProperty("scanBudgetHit", budgetHit);
-        JsonArray regionArr = new JsonArray();
-        int unfinished = 0;
-        int totalFloating = 0;
-        for (ReviewRegion r : regions) {
-            JsonObject one = new JsonObject();
-            one.addProperty("agent", r.claim.agentName);
-            one.addProperty("taskId", r.claim.taskId);
-            one.addProperty("claimId", r.claim.id);
-            one.add("bounds", Json.GSON.toJsonTree(r.claim.bounds.toArray()));
-            one.addProperty("version", r.version);
-            one.addProperty("builtBlocks", r.blocks.size());
-            one.addProperty("floatingBlocks", r.floating);
-            one.addProperty("components", r.components);
-            one.addProperty("finished", r.blocks.size() > 0);
-            if (r.occupied != null) {
-                one.add("occupiedBounds", Json.GSON.toJsonTree(r.occupied.toArray()));
-            }
-            if (r.blocks.isEmpty()) {
-                unfinished++;
-                one.addProperty("issue", "该区尚无归档建造方块：子 Agent 未 submit_build 或未完工");
-            }
-            if (r.floating > 0) {
-                totalFloating += r.floating;
-            }
-            regionArr.add(one);
-        }
-        out.add("regions", regionArr);
-        JsonArray seamArr = new JsonArray();
-        int seamGaps = 0;
-        int seamMismatches = 0;
-        int pairs = 0;
-        for (int i = 0; i < regions.size(); i++) {
-            for (int j = i + 1; j < regions.size(); j++) {
-                ReviewRegion a = regions.get(i);
-                ReviewRegion b = regions.get(j);
-                if (a.blocks.isEmpty() || b.blocks.isEmpty()) {
-                    continue;
-                }
-                int[] ax = seamAxis(a.claim.bounds, b.claim.bounds, gap);
-                if (ax == null) {
-                    continue;
-                }
-                pairs++;
-                JsonObject seam = new JsonObject();
-                seam.addProperty("agentA", a.claim.agentName);
-                seam.addProperty("agentB", b.claim.agentName);
-                seam.addProperty("taskIdA", a.claim.taskId);
-                seam.addProperty("taskIdB", b.claim.taskId);
-                analyzeSeam(a, b, ax[0], ax[1] == 1, gap, maxSamples, seam);
-                seamGaps += Json.integer(seam, "gapColumns", 0);
-                seamMismatches += Json.integer(seam, "heightMismatchColumns", 0);
-                seamArr.add(seam);
-            }
-        }
-        out.add("seams", seamArr);
-        out.addProperty("adjacentPairs", pairs);
-        out.addProperty("seamGapColumns", seamGaps);
-        out.addProperty("seamHeightMismatchColumns", seamMismatches);
-        out.addProperty("totalFloatingBlocks", totalFloating);
-        out.addProperty("unfinishedRegions", unfinished);
-        boolean pass = seamGaps == 0 && seamMismatches == 0 && unfinished == 0 && totalFloating == 0;
-        out.addProperty("pass", pass);
-        StringBuilder advice = new StringBuilder();
-        if (active.size() < 2) {
-            advice.append("ACTIVE 认领不足 2 个，未形成分区；多 Agent 建造应先由主 Agent 划分子区并各自认领。");
-        } else if (pass) {
-            advice.append("邻区接缝对齐、无悬空、各区均已完工：验收通过。建议再 capture(mode=world, view=around) 人眼复核外观。");
-        } else {
-            advice.append("验收未通过：");
-            if (seamGaps > 0) {
-                advice.append("有 ").append(seamGaps).append(" 列邻区接缝断开（见 seams.samples 可修坐标），派对应子 Agent 补缝；");
-            }
-            if (seamMismatches > 0) {
-                advice.append("有 ").append(seamMismatches).append(" 列邻区高度错位，按 samples.offset 对齐标高；");
-            }
-            if (unfinished > 0) {
-                advice.append("有 ").append(unfinished).append(" 个子区未完工（builtBlocks=0），催办或接管；");
-            }
-            if (totalFloating > 0) {
-                advice.append("有 ").append(totalFloating).append(" 格悬空需补支撑；");
-            }
-            advice.append("修复后重新 review_build 直到 pass=true。");
-        }
-        out.addProperty("advice", advice.toString());
-    }
-
-    /** 一个认领区在验收里的干净建造数据。 */
-    private static final class ReviewRegion {
-        BuildClaim claim;
-        int version;
-        final Map<Long, Placement> blocks = new HashMap<>();
-        final Map<Long, Integer> colTop = new HashMap<>();
-        final Map<Long, Integer> colBottom = new HashMap<>();
-        Bounds occupied;
-        int floating;
-        int components;
-    }
-
-    private static long columnKey(int x, int z) {
-        return ((long) x << 32) ^ (z & 0xffffffffL);
-    }
-
-    /** 逐区质量：6 邻接连通分量数 + 悬空（无支撑路径）方块数。 */
-    private static void regionQuality(ReviewRegion r) {
-        if (r.blocks.isEmpty()) {
-            return;
-        }
-        int[][] dirs = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
-        Set<Long> seen = new HashSet<>();
-        int components = 0;
-        for (Long start : r.blocks.keySet()) {
-            if (!seen.add(start)) {
-                continue;
-            }
-            components++;
-            java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
-            queue.addLast(start);
-            while (!queue.isEmpty()) {
-                long k = queue.removeFirst();
-                Placement p = r.blocks.get(k);
-                for (int[] d : dirs) {
-                    long nk = VoxelWorld.key(p.x + d[0], p.y + d[1], p.z + d[2]);
-                    if (r.blocks.containsKey(nk) && seen.add(nk)) {
-                        queue.addLast(nk);
-                    }
-                }
-            }
-        }
-        r.components = components;
-        Set<Long> supported = new HashSet<>();
-        java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
-        int bottom = r.occupied == null ? 0 : r.occupied.y1;
-        for (Map.Entry<Long, Placement> e : r.blocks.entrySet()) {
-            Placement p = e.getValue();
-            boolean below = r.blocks.containsKey(VoxelWorld.key(p.x, p.y - 1, p.z));
-            if (below || p.y == bottom) {
-                if (supported.add(e.getKey())) {
-                    queue.addLast(e.getKey());
-                }
-            }
-        }
-        while (!queue.isEmpty()) {
-            long k = queue.removeFirst();
-            Placement p = r.blocks.get(k);
-            for (int[] d : dirs) {
-                long nk = VoxelWorld.key(p.x + d[0], p.y + d[1], p.z + d[2]);
-                if (r.blocks.containsKey(nk) && supported.add(nk)) {
-                    queue.addLast(nk);
-                }
-            }
-        }
-        r.floating = r.blocks.size() - supported.size();
-    }
-
-    /** 判定两认领是否相邻：返回 {axis, aLow}（0=x/1=y/2=z，aLow=1 表示 A 在低侧），取间距最小的轴；不相邻返回 null。 */
-    private static int[] seamAxis(Bounds a, Bounds b, int gap) {
-        int[] best = null;
-        int bestDist = Integer.MAX_VALUE;
-        boolean oy = a.y1 <= b.y2 && b.y1 <= a.y2;
-        boolean oz = a.z1 <= b.z2 && b.z1 <= a.z2;
-        boolean ox = a.x1 <= b.x2 && b.x1 <= a.x2;
-        if (oy && oz) {
-            int d = b.x1 - a.x2 - 1;
-            if (d >= 0 && d <= gap && d < bestDist) {
-                bestDist = d;
-                best = new int[]{0, 1};
-            }
-            d = a.x1 - b.x2 - 1;
-            if (d >= 0 && d <= gap && d < bestDist) {
-                bestDist = d;
-                best = new int[]{0, 0};
-            }
-        }
-        if (ox && oy) {
-            int d = b.z1 - a.z2 - 1;
-            if (d >= 0 && d <= gap && d < bestDist) {
-                bestDist = d;
-                best = new int[]{2, 1};
-            }
-            d = a.z1 - b.z2 - 1;
-            if (d >= 0 && d <= gap && d < bestDist) {
-                bestDist = d;
-                best = new int[]{2, 0};
-            }
-        }
-        if (ox && oz) {
-            int d = b.y1 - a.y2 - 1;
-            if (d >= 0 && d <= gap && d < bestDist) {
-                bestDist = d;
-                best = new int[]{1, 1};
-            }
-            d = a.y1 - b.y2 - 1;
-            if (d >= 0 && d <= gap && d < bestDist) {
-                bestDist = d;
-                best = new int[]{1, 0};
-            }
-        }
-        return best;
-    }
-
-    /** 接缝分析：X/Z 缝比高度轮廓（错位），Y 缝比 footprint 覆盖（衔接），回报可修坐标。 */
-    private static void analyzeSeam(ReviewRegion a, ReviewRegion b, int axis, boolean aLow,
-                                    int gap, int maxSamples, JsonObject seam) {
-        ReviewRegion lo = aLow ? a : b;
-        ReviewRegion hi = aLow ? b : a;
-        Bounds lb = lo.claim.bounds;
-        Bounds hb = hi.claim.bounds;
-        int slab = gap + 2;
-        int aligned = 0;
-        int mismatch = 0;
-        int gapCols = 0;
-        int empty = 0;
-        int maxOffset = 0;
-        JsonArray samples = new JsonArray();
-        seam.addProperty("axis", axis == 0 ? "x" : axis == 1 ? "y" : "z");
-        seam.addProperty("lowAgent", lo.claim.agentName);
-        seam.addProperty("highAgent", hi.claim.agentName);
-        if (axis == 0 || axis == 2) {
-            int freeLo;
-            int freeHi;
-            int loFace;
-            int hiFace;
-            if (axis == 0) {
-                freeLo = Math.max(lb.z1, hb.z1);
-                freeHi = Math.min(lb.z2, hb.z2);
-                loFace = lb.x2;
-                hiFace = hb.x1;
-            } else {
-                freeLo = Math.max(lb.x1, hb.x1);
-                freeHi = Math.min(lb.x2, hb.x2);
-                loFace = lb.z2;
-                hiFace = hb.z1;
-            }
-            seam.addProperty("interfaceCoord", (loFace + hiFace) / 2);
-            if (freeLo > freeHi) {
-                seam.addProperty("gapColumns", 0);
-                seam.addProperty("heightMismatchColumns", 0);
-                seam.addProperty("note", "另两轴无重叠，不构成有效接缝");
+        var reader = reviewReader(sp, project);
+        if (configure) {
+            JsonObject plan = ProjectReview.plan(project, args, reader);
+            JsonObject previous = project.reviewPlan;
+            String current = previous == null ? "" : Json.str(previous, "planId", "");
+            if (!current.equals(Json.str(plan, "planId", "")) && !current.equals(Json.str(args, "expectedPlanId", ""))) {
+                out.addProperty("code", "PLAN_CHANGED");
+                out.addProperty("planId", current);
+                out.addProperty("error", "项目清单已变化，请核对 list_regions 的 planId 后再更新");
                 return;
             }
-            int len = freeHi - freeLo + 1;
-            int step = Math.max(1, (len + maxSamples - 1) / maxSamples);
-            for (int f = freeLo; f <= freeHi; f += step) {
-                Integer aTop = null;
-                Integer bTop = null;
-                for (int s = 0; s < slab; s++) {
-                    int lx = axis == 0 ? loFace - s : f;
-                    int lz = axis == 0 ? f : loFace - s;
-                    Integer t = lo.colTop.get(columnKey(lx, lz));
-                    if (t != null && (aTop == null || t > aTop)) {
-                        aTop = t;
-                    }
-                    int hx = axis == 0 ? hiFace + s : f;
-                    int hz = axis == 0 ? f : hiFace + s;
-                    t = hi.colTop.get(columnKey(hx, hz));
-                    if (t != null && (bTop == null || t > bTop)) {
-                        bTop = t;
-                    }
-                }
-                int ix = axis == 0 ? (loFace + hiFace) / 2 : f;
-                int iz = axis == 0 ? f : (loFace + hiFace) / 2;
-                if (aTop != null && bTop != null) {
-                    int diff = Math.abs(aTop - bTop);
-                    if (diff > 1) {
-                        mismatch++;
-                        maxOffset = Math.max(maxOffset, diff);
-                        addSeamSample(samples, ix, Math.max(aTop, bTop), iz, "heightMismatch", diff, aTop, bTop);
-                    } else {
-                        aligned++;
-                    }
-                } else if (aTop != null || bTop != null) {
-                    gapCols++;
-                    addSeamSample(samples, ix, aTop != null ? aTop : bTop, iz, "gap", 0,
-                            aTop == null ? -1 : aTop, bTop == null ? -1 : bTop);
-                } else {
-                    empty++;
-                }
-            }
-        } else {
-            int xLo = Math.max(lb.x1, hb.x1);
-            int xHi = Math.min(lb.x2, hb.x2);
-            int zLo = Math.max(lb.z1, hb.z1);
-            int zHi = Math.min(lb.z2, hb.z2);
-            seam.addProperty("interfaceCoord", (lb.y2 + hb.y1) / 2);
-            if (xLo > xHi || zLo > zHi) {
-                seam.addProperty("gapColumns", 0);
-                seam.addProperty("heightMismatchColumns", 0);
-                seam.addProperty("note", "footprint 无重叠，不构成有效接缝");
-                return;
-            }
-            int area = (xHi - xLo + 1) * (zHi - zLo + 1);
-            int step = Math.max(1, (int) Math.ceil(Math.sqrt((double) area / maxSamples)));
-            int iy = (lb.y2 + hb.y1) / 2;
-            for (int x = xLo; x <= xHi; x += step) {
-                for (int z = zLo; z <= zHi; z += step) {
-                    long ck = columnKey(x, z);
-                    Integer lt = lo.colTop.get(ck);
-                    Integer hb2 = hi.colBottom.get(ck);
-                    boolean lp = lt != null && lt >= lb.y2 - slab + 1;
-                    boolean hp = hb2 != null && hb2 <= hb.y1 + slab - 1;
-                    if (lp && hp) {
-                        aligned++;
-                    } else if (lp || hp) {
-                        gapCols++;
-                        addSeamSample(samples, x, iy, z, "gap", 0, lp ? 1 : 0, hp ? 1 : 0);
-                    } else {
-                        empty++;
-                    }
-                }
-            }
-        }
-        seam.addProperty("alignedColumns", aligned);
-        seam.addProperty("heightMismatchColumns", mismatch);
-        seam.addProperty("gapColumns", gapCols);
-        seam.addProperty("emptyColumns", empty);
-        seam.addProperty("maxOffset", maxOffset);
-        seam.add("samples", samples);
-        seam.addProperty("verdict", mismatch == 0 && gapCols == 0 ? "connected"
-                : mismatch > 0 ? "misaligned" : "disconnected");
-    }
-
-    private static void addSeamSample(JsonArray samples, int x, int y, int z,
-                                      String kind, int offset, int aTop, int bTop) {
-        if (samples.size() >= 32) {
+            project.reviewPlan = plan;
+            try { saveMemory(project); }
+            catch (RuntimeException failure) { project.reviewPlan = previous; throw failure; }
+            out.add("plan", plan);
+            out.add("planId", plan.get("planId"));
             return;
         }
-        JsonObject s = new JsonObject();
-        s.add("pos", Json.GSON.toJsonTree(new int[]{x, y, z}));
-        s.addProperty("kind", kind);
-        s.addProperty("offset", offset);
-        s.addProperty("lowTop", aTop);
-        s.addProperty("highTop", bTop);
-        samples.add(s);
+        long active = claims.active().stream().filter(c -> {
+            BuildMemory t = memories.get(c.taskId);
+            return t != null && t.project().equals(project.taskId) && !c.expired(System.currentTimeMillis());
+        }).count();
+        out.addProperty("activeClaims", active);
+        JsonObject plan = project.reviewPlan;
+        if (plan != null && args.has("planId") && !args.get("planId").equals(plan.get("planId"))) plan = null;
+        var review = new ProjectReview.Job(project,plan,reader,
+                Math.max(1,Math.min(2_000_000,Json.integer(args,"scanBudget",400000))),archiveIO);
+        JsonObject original = project.reviewPlan;
+        String permission = project.permissionVersion();
+        var expected = new ArrayList<java.util.function.BooleanSupplier>();
+        if (plan!=null) for (var item : plan.getAsJsonArray("regions")) {
+            JsonObject entry = item.getAsJsonObject();
+            BuildMemory task = memories.get(Json.str(entry,"taskId",""));
+            if (task==null || !project.taskId.equals(task.project())) continue;
+            String id = Json.str(entry,"regionId","");
+            BuildRegion region = task.region(id);
+            if (region==null || region.bounds==null) continue;
+            int version = task.version, confirmed = region.confirmedVersion, progress = region.progress;
+            String status = region.status;
+            int[] bounds = region.bounds.clone();
+            expected.add(() -> memories.get(task.taskId)==task && task.version==version && !commits.busy(task.taskId)
+                    && task.region(id)==region && region.confirmedVersion==confirmed && region.progress==progress
+                    && status.equals(region.status) && java.util.Arrays.equals(bounds,region.bounds));
+        }
+        enqueueArchive(sp,m,out,deadline -> {
+            if (memories.get(project.taskId)!=project || project.reviewPlan!=original
+                    || !permission.equals(project.permissionVersion())
+                    || expected.stream().anyMatch(valid -> !valid.getAsBoolean())) {
+                throw new IllegalStateException("项目清单或施工区域在审查期间变化");
+            }
+            if (!review.advance(deadline)) return false;
+            review.report().entrySet().forEach(e -> out.add(e.getKey(),e.getValue()));
+            out.addProperty("projectSnapshot",CommitProtocol.fingerprint(Json.GSON.toJson(projectHeads(m))));
+            return true;
+        });
+    }
+
+    private record RouteQuery(UUID owner, String request, String task, String permission, int version,
+                              Map<String,ProjectHead> heads, Walkability search, JsonObject result) {}
+    private final java.util.ArrayDeque<RouteQuery> routes = new java.util.ArrayDeque<>();
+
+    private void tickRoutes() {
+        if (routes.isEmpty()) return;
+        RouteQuery job = routes.removeFirst();
+        ServerPlayer player = online.apply(job.owner());
+        if (player == null) return;
+        BuildMemory m = memories.get(job.task());
+        JsonObject out = job.result();
+        try {
+            if (m == null || !authorized(player, job.task()) || m.version != job.version()
+                    || !m.permissionVersion().equals(job.permission()) || !projectHeads(m).equals(job.heads())
+                    || !m.dimension.equals(player.serverLevel().dimension().location().toString())) {
+                throw new IllegalStateException("通行检查期间权限、维度或项目分区版本改变");
+            }
+            if (!job.search().advance(System.nanoTime() + 3_000_000)) {
+                routes.addLast(job);
+                return;
+            }
+            job.search().report().entrySet().forEach(e -> out.add(e.getKey(), e.getValue()));
+            out.addProperty("version", m.version);
+            out.addProperty("source", "world");
+            out.addProperty("projectSnapshot",CommitProtocol.fingerprint(Json.GSON.toJson(job.heads())));
+        } catch (RuntimeException ex) {
+            out.addProperty("code","INCOMPLETE");
+            out.addProperty("pass",false);
+            out.addProperty("result","INCOMPLETE");
+            out.addProperty("error", ex.toString());
+        }
+        sendQueryResult(player, job.request(), out);
     }
 
     private void queryReadWorld(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
@@ -2344,9 +2004,9 @@ public final class AgentManager {
                 if (cursor == null || cursor.size() != 3) {
                     throw new IllegalArgumentException("cursor 需要 [x,y,z]");
                 }
-                x = cursor.get(0).getAsLong();
-                y = cursor.get(1).getAsLong();
-                z = cursor.get(2).getAsLong();
+                x = Json.exactInteger(cursor.get(0));
+                y = Json.exactInteger(cursor.get(1));
+                z = Json.exactInteger(cursor.get(2));
             } catch (Exception e) {
                 out.addProperty("error", "cursor 无效：" + e.getMessage());
                 return;
@@ -2366,13 +2026,13 @@ public final class AgentManager {
             if (level.isLoaded(pos)) {
                 loaded++;
                 var state = level.getBlockState(pos);
-                if (!state.isAir()) {
+                if (!state.isAir() || Json.bool(args, "includeAir", false)) {
                     JsonArray one = new JsonArray();
                     one.add((int) x);
                     one.add((int) y);
                     one.add((int) z);
-                    one.add(String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
-                            .getKey(state.getBlock())));
+                    one.add(Json.bool(args, "includeState", false) ? BlockStates.full(state)
+                            : String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock())));
                     blocks.add(one);
                 }
             }
@@ -2391,6 +2051,8 @@ public final class AgentManager {
         out.addProperty("returned", blocks.size());
         out.addProperty("scanned", scanned);
         out.addProperty("loaded", loaded);
+        out.addProperty("unloaded", scanned - loaded);
+        out.addProperty("version", memory.version);
         out.addProperty("truncated", hasMore);
         out.addProperty("hasMore", hasMore);
         if (hasMore) {
@@ -2410,68 +2072,30 @@ public final class AgentManager {
      * 让外部 Agent 在规划前真正读懂地形，而不是靠 groundSamples 的几个采样点猜地面。
      * 区域解析规则与 read_world 一致；逐格原始方块仍走 read_world。
      */
-    private void querySurveyTerrain(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
-        JsonObject args = parseObject(payload);
-        Bounds box = memory.activeRegion().bounds();
-        String regionId = Json.str(args, "regionId", "");
-        if (!regionId.isBlank()) {
-            BuildRegion selected = memory.region(regionId);
-            if (selected == null) {
-                out.addProperty("error", "区域不存在：" + regionId);
-                return;
-            }
-            box = selected.bounds();
-        }
-        if (args.has("region")) {
-            try {
-                box = boundsArgument(args, "region");
-            } catch (Exception e) {
-                out.addProperty("error", e.getMessage());
-                return;
-            }
-        } else if (Json.bool(args, "root", false)) {
-            box = memory.bounds;
-        }
-        if (box == null) {
-            out.addProperty("error", "请先选择根建造区");
-            return;
-        }
-        if (memory.bounds == null || !memory.bounds.contains(box)) {
-            out.addProperty("error", "地形勘测范围必须位于根建造区内");
-            return;
-        }
-        if (box.volume() <= 0) {
-            out.addProperty("error", "地形勘测范围不能为空");
-            return;
-        }
-        TerrainSurvey.survey(player.serverLevel(), box, args, out);
-    }
+    private record SurveyQuery(UUID owner, String request, String task, String permission, int version,
+                               TerrainSurvey.Job scan, JsonObject result) {}
+    private final java.util.ArrayDeque<SurveyQuery> surveys = new java.util.ArrayDeque<>();
 
-    /** 逐列精确地表（1 格 groundY/surface/water），供地基/平整/墙体做地形自适应。 */
-    private void queryGroundColumns(ServerPlayer player, BuildMemory memory, String payload, JsonObject out) {
-        JsonObject args = parseObject(payload);
-        Bounds box = memory.activeRegion().bounds();
-        String regionId = Json.str(args, "regionId", "");
-        if (!regionId.isBlank()) {
-            BuildRegion selected = memory.region(regionId);
-            if (selected == null) {
-                out.addProperty("error", "区域不存在：" + regionId);
+    private void tickSurveys() {
+        if (surveys.isEmpty()) return;
+        SurveyQuery job = surveys.removeFirst();
+        ServerPlayer player = online.apply(job.owner());
+        if (player == null) return;
+        BuildMemory m = memories.get(job.task());
+        try {
+            if (m == null || !authorized(player, job.task()) || m.version != job.version()
+                    || !m.permissionVersion().equals(job.permission()) || commits.busy(job.task())
+                    || !m.dimension.equals(player.serverLevel().dimension().location().toString())) {
+                throw new IllegalStateException("勘测期间权限、维度或版本改变");
+            }
+            if (!job.scan().advance(System.nanoTime()+3_000_000L)) {
+                surveys.addLast(job);
                 return;
             }
-            box = selected.bounds();
+        } catch (RuntimeException failure) {
+            job.result().addProperty("error", failure.toString());
         }
-        if (args.has("region")) {
-            try {
-                box = boundsArgument(args, "region");
-            } catch (Exception e) {
-                out.addProperty("error", e.getMessage());
-                return;
-            }
-        } else if (Json.bool(args, "root", false)) {
-            box = memory.bounds;
-        }
-        // columns 自己解析 args.bounds / args.footprint；这里把已解析的区域作为兜底。
-        TerrainSurvey.columns(player.serverLevel(), args, box, out);
+        sendQueryResult(player, job.request(), job.result());
     }
 
     /**
@@ -2538,432 +2162,265 @@ public final class AgentManager {
                 + "客户端截图是否可见仍取决于视距。");
     }
 
-    private void queryBuildStatus(String taskId, JsonObject out) {
-        BuildMemory m = memories.get(taskId);
-        if (m == null) {
-            out.addProperty("error", "任务记忆不存在：" + taskId);
-            return;
-        }
-        CommitJob job = commitJobs.get(taskId);
-        int pending = job == null ? 0 : job.pending.size();
-        out.addProperty("version", m.version);
-        out.addProperty("status", m.status);
-        out.addProperty("stage", m.stage);
-        out.addProperty("blocksPlacedTotal", m.blocksPlacedTotal);
-        out.addProperty("pendingWrites", pending);
-        out.addProperty("writing", pending > 0);
+    private void queryBuildStatus(BuildMemory m, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        String id = Json.str(args, "commitId", "");
+        JsonObject result = commits.status(m, id);
+        result.entrySet().forEach(e -> out.add(e.getKey(), e.getValue()));
         out.addProperty("pendingCapacity", BuilderConfig.maxPendingSubmitBlocks());
-        out.addProperty("throttled", pending >= BuilderConfig.maxPendingSubmitBlocks());
-        // done 只在「队列清空 + 归档已落盘」时为真：崩溃安全语义下，
-        // 仅仅世界写完不算完成，必须 WAL 已关闭、方块图已归档。
-        boolean durable = job == null || job.durable;
-        out.addProperty("durable", durable && pending == 0);
-        out.addProperty("done", "DONE".equals(m.status) && pending == 0 && durable);
-        if (job != null) {
-            out.addProperty("received", job.total);
-            out.addProperty("written", job.written);
-            out.addProperty("vanished", job.vanished);
-            out.addProperty("journalPending", !job.durable);
-            out.addProperty("recoveredFromJournal", job.recovered);
-        }
+        out.addProperty("throttled", commits.remaining(m.taskId) >= BuilderConfig.maxPendingSubmitBlocks());
     }
 
-    /**
-     * 对账：拿归档方块图逐格比对真实世界，返回缺失 / 被改 / 未加载的坐标。
-     *
-     * <p>这是「崩溃后确定性补差」的入口：生成器是确定性的，但世界可能回滚到 autosave。
-     * 与其让 Agent 凭记忆重建，不如直接 diff(归档, 世界) 并把缺失部分重新排队。
-     * {@code repair=true} 时把缺失方块写回队列（走同一套 WAL + 预算），幂等可重复调用。
-     */
+    private static Bounds regionFilter(BuildMemory m, JsonObject args) {
+        BuildRegion r = m.region(Json.str(args, "regionId", m.activeRegionId));
+        if (r == null || r.bounds() == null || m.bounds == null || !m.bounds.contains(r.bounds())) {
+            throw new IllegalArgumentException("区域无效或不在当前选区");
+        }
+        return r.bounds();
+    }
+
+    private static String actual(ServerLevel level, Placement p) {
+        BlockPos pos = new BlockPos(p.x, p.y, p.z);
+        return level.isLoaded(pos) ? BlockStates.full(level.getBlockState(pos)) : null;
+    }
+
+    private record ProjectHead(int version, String hash, boolean writing) {}
+
+    private Map<String,ProjectHead> projectHeads(BuildMemory scope) {
+        Map<String,ProjectHead> heads = new java.util.TreeMap<>();
+        for (BuildMemory other : memories.values()) {
+            if (!scope.worldId.equals(other.worldId) || !scope.project().equals(other.project())
+                    || !scope.ownerUuid.equals(other.ownerUuid) || !scope.dimension.equals(other.dimension)) continue;
+            boolean writing = commits.busy(other.taskId);
+            if (other.version>0 || writing) heads.put(other.taskId,
+                    new ProjectHead(other.version,other.version>0 ? store.archiveHash(other,other.version) : "",writing));
+        }
+        return heads;
+    }
+
+    /** 客户端内部查询。只向同一项目返回取景盒内的坐标索引，完整材质从当前客户端世界采集。 */
+    private boolean queryPreviewIndex(ServerPlayer player, BuildMemory m, JsonObject args, JsonObject out) {
+        Bounds box = boundsArgument(args,"region");
+        if (m.bounds==null || !m.bounds.contains(box) || Json.integer(args,"version",-1)!=m.version
+                || !m.permissionVersion().equals(Json.str(args,"permissionVersion",""))) {
+            throw new IllegalArgumentException("预览区域、版本或权限不一致");
+        }
+        var heads = projectHeads(m);
+        var fingerprint = CommitProtocol.fingerprint(Json.GSON.toJson(heads));
+        out.addProperty("projectSnapshot",fingerprint);
+        out.addProperty("version",m.version);
+        out.addProperty("projectTasks",heads.size());
+        out.addProperty("missingArchives",heads.values().stream().filter(t -> t.hash().isEmpty()).count());
+        out.addProperty("activeWrites",heads.values().stream().filter(ProjectHead::writing).count());
+        if (args.has("projectSnapshot")) {
+            if (!fingerprint.equals(Json.str(args,"projectSnapshot",""))) throw new IllegalStateException("取景期间项目变更");
+            return false;
+        }
+        var index = new PreviewIndex(box,Json.integer(args,"limit",150_000));
+        if (heads.isEmpty()) {
+            index.encode().entrySet().forEach(e -> out.add(e.getKey(),e.getValue()));
+            return false;
+        }
+        var storage = store;
+        var encoded = CompletableFuture.supplyAsync(() -> {
+            for (var e : heads.entrySet()) {
+                ProjectHead ref = e.getValue();
+                if (!ref.hash().isEmpty()) index.include(storage.loadPlacements(e.getKey(),ref.version(),ref.hash()));
+            }
+            return index.encode();
+        },archiveIO);
+        enqueueArchive(player,m,out,deadline -> {
+            if (!encoded.isDone()) return false;
+            if (!projectHeads(m).equals(heads)) throw new IllegalStateException("取景期间项目变更");
+            encoded.join().entrySet().forEach(e -> out.add(e.getKey(),e.getValue()));
+            return true;
+        });
+        return true;
+    }
+
     private void queryReconcile(ServerPlayer player, BuildMemory m, String payload, JsonObject out) {
         JsonObject args = parseObject(payload);
         int version = Json.integer(args, "version", m.version);
-        String regionId = Json.str(args, "regionId", "");
-        Bounds filter = null;
-        if (!regionId.isBlank()) {
-            BuildRegion region = m.region(regionId);
-            if (region == null) {
-                out.addProperty("error", "区域不存在：" + regionId);
-                return;
-            }
-            filter = region.bounds();
+        if (commits.busy(m.taskId) || !store.confirmed(m, version)) {
+            throw new IllegalArgumentException("该版本没有已确认的方块归档");
         }
-        List<Placement> archive = loadPlacements(m.taskId, version);
-        if (archive.isEmpty()) {
-            out.addProperty("error", "该版本没有归档方块图，无法对账：v" + version);
-            return;
-        }
-        var level = player == null ? null : player.serverLevel();
-        if (level == null) {
-            out.addProperty("error", "无法解析玩家所在维度");
-            return;
-        }
-        int match = 0;
-        int unloaded = 0;
-        List<CommitBlock> missing = new ArrayList<>();
-        JsonArray samples = new JsonArray();
-        int limit = Math.max(1, Math.min(2000, Json.integer(args, "sampleLimit", 200)));
-        for (Placement p : archive) {
-            if (filter != null && !filter.contains(p.x, p.y, p.z)) {
-                continue;
-            }
-            BlockPos pos = new BlockPos(p.x, p.y, p.z);
-            if (!level.isLoaded(pos)) {
-                unloaded++;
-                continue;
-            }
-            String wanted = p.state == null || p.state.isBlank() ? p.block : p.block + "[" + p.state + "]";
-            var actual = level.getBlockState(pos);
-            String actualId = String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
-                    .getKey(actual.getBlock()));
-            String wantedBase = p.block.contains(":") ? p.block.substring(p.block.indexOf(':') + 1) : p.block;
-            if (actualId.equals(wantedBase) || actualId.equals(p.block)) {
-                match++;
-                continue;
-            }
-            missing.add(new CommitBlock(p.x, p.y, p.z, wanted));
-            if (samples.size() < limit) {
-                JsonObject one = new JsonObject();
-                one.addProperty("x", p.x);
-                one.addProperty("y", p.y);
-                one.addProperty("z", p.z);
-                one.addProperty("expected", wanted);
-                one.addProperty("actual", actual.isAir() ? "minecraft:air" : actualId);
-                samples.add(one);
-            }
-        }
-        out.addProperty("version", version);
-        out.addProperty("archiveBlocks", archive.size());
-        out.addProperty("matched", match);
-        out.addProperty("missing", missing.size());
-        out.addProperty("unloaded", unloaded);
-        out.add("samples", samples);
-        boolean repair = Json.bool(args, "repair", false);
-        if (repair && !missing.isEmpty()) {
-            CommitJob job = commitJobs.get(m.taskId);
-            if (job == null) {
-                job = new CommitJob(m.taskId, m.dimension);
-                job.regionId = regionId.isBlank() ? m.activeRegionId : regionId;
-                job.journal = new baocup.builder.memory.BuildJournal(store.journalDir(), m.taskId);
-                job.journal.open(m.dimension, job.regionId,
-                        filter == null ? null : filter.toArray(), "对账补差 v" + version);
-                commitJobs.put(m.taskId, job);
-            }
-            List<baocup.builder.memory.BuildJournal.Entry> entries = new ArrayList<>();
-            for (CommitBlock block : missing) {
-                job.pending.put(commitSortKey(block.x(), block.y(), block.z()), block);
-                entries.add(new baocup.builder.memory.BuildJournal.Entry(
-                        block.x(), block.y(), block.z(), block.fullState()));
-            }
-            job.journal.batch(entries, true);
-            job.total += missing.size();
-            job.last = true;
-            m.status = "BUILDING";
-            m.stage = "对账补差 · v" + version;
-            out.addProperty("repairQueued", missing.size());
-            log(m.taskId, "提交", "WARN", "对账发现 " + missing.size()
-                    + " 格与归档不一致，已重新排队补写（幂等，可重复调用）");
-        } else {
-            out.addProperty("repairQueued", 0);
-        }
-        out.addProperty("hint", missing.isEmpty()
-                ? "世界与归档一致，无需补差"
-                : "传 repair=true 可把缺失方块重新排队写回；未加载区块请先靠近或 load_world");
+        Bounds box = regionFilter(m, args);
+        String regionId = Json.str(args, "regionId", m.activeRegionId);
+        String scope = m.worldId + "|" + player.getUUID() + "|" + m.taskId + "|" + regionId
+                + "|" + m.version + "|" + version + "|" + m.permissionVersion();
+        var future = loadAsync(m,version).thenApplyAsync(archive ->
+                new ArchiveChecks.ReconcileJob(archive,box,args,scope,p -> actual(player.serverLevel(),p)),archiveIO);
+        enqueueArchive(player,m,out,deadline -> {
+            if (!box.display().equals(regionFilter(m,args).display())) throw new IllegalStateException("对账范围已变化");
+            if (!future.isDone()) return false;
+            var job = future.join();
+            if (!job.advance(deadline)) return false;
+            job.report().entrySet().forEach(e -> out.add(e.getKey(),e.getValue()));
+            out.addProperty("version",version);
+            out.addProperty("regionId",regionId);
+            out.addProperty("headVersion",m.version);
+            return true;
+        });
     }
 
-    /**
-     * 回读方块图，客户端重启后用它恢复本地 VoxelWorld。
-     *
-     * <p>{@code mode} 显式决定数据来源，不再靠「归档为空就偷偷扫世界」的隐式回退：
-     * <ul>
-     *   <li>{@code archive}（默认）：只读归档版本；</li>
-     *   <li>{@code world}：确定性扫描指定区域的真实世界，按列用高度图界定 Y 范围，
-     *       并回报未加载列数 —— 大盒不会再静默返回 0；</li>
-     *   <li>{@code auto}：归档优先，归档为空再扫世界。</li>
-     * </ul>
-     * {@code regionId} 写错时直接报错，绝不静默回落到 root。
-     */
     private void queryResume(ServerPlayer player, String taskId, String payload, JsonObject out) {
         BuildMemory m = memories.get(taskId);
-        if (m == null) {
-            out.addProperty("error", "任务记忆不存在：" + taskId);
-            return;
-        }
         JsonObject args = parseObject(payload);
-        String requestedRegion = Json.str(args, "regionId", m.activeRegionId);
-        BuildRegion region = m.region(requestedRegion);
-        if (region == null) {
-            out.addProperty("error", "区域不存在：" + requestedRegion + "（不会回落到 root）");
-            return;
-        }
-        Bounds filter = region.bounds();
-        String mode = Json.str(args, "mode", "auto").trim().toLowerCase();
-        if (!mode.equals("archive") && !mode.equals("world") && !mode.equals("auto")) {
-            out.addProperty("error", "mode 只能是 archive / world / auto");
-            return;
-        }
+        Bounds box = regionFilter(m, args);
+        String region = Json.str(args, "regionId", m.activeRegionId);
+        String mode = Json.str(args, "mode", "archive");
+        if (!Set.of("archive", "world", "auto").contains(mode)) throw new IllegalArgumentException("无效恢复模式");
         int version = Json.integer(args, "version", m.version);
-        List<Placement> matches = new ArrayList<>();
-        String source = "archive";
-        if (!mode.equals("world")) {
-            for (Placement placement : loadPlacements(taskId, version)) {
-                if (filter == null || filter.contains(placement.x, placement.y, placement.z)) {
-                    matches.add(placement);
-                }
-            }
+        if (version < 0 || version > m.version || commits.busy(taskId)) {
+            throw new IllegalArgumentException("版本无效或存在未完成的事务");
         }
-        int unloadedColumns = 0;
-        int scannedColumns = 0;
-        boolean truncated = false;
-        if ((mode.equals("world") || (mode.equals("auto") && matches.isEmpty()))
-                && filter != null && player != null) {
-            source = "world";
-            matches.clear();
-            var level = player.serverLevel();
-            int maxBlocks = Math.max(1024, Math.min(2_000_000,
-                    Json.integer(args, "maxBlocks", 400_000)));
-            maxBlocks = Math.min(maxBlocks, BuilderConfig.maxLoadedWorldBlocks());
-            // 按列扫描：先用高度图把 Y 范围收窄到「地表以下 8 格 ~ 区域顶」，
-            // 避免整盒体积遍历；未加载的列单独计数，不再表现为「返回 0」。
-            outer:
-            for (int x = filter.x1; x <= filter.x2; x++) {
-                for (int z = filter.z1; z <= filter.z2; z++) {
-                    BlockPos surface = new BlockPos(x, level.getMaxBuildHeight() - 1, z);
-                    if (!level.isLoaded(surface)) {
-                        unloadedColumns++;
-                        continue;
-                    }
-                    scannedColumns++;
-                    int ground = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types
-                            .MOTION_BLOCKING_NO_LEAVES, x, z);
-                    int from = Math.max(filter.y1, Math.min(filter.y2, ground - 8));
-                    for (int y = from; y <= filter.y2; y++) {
-                        var state = level.getBlockState(new BlockPos(x, y, z));
-                        if (state.isAir()) {
-                            continue;
-                        }
-                        String base = String.valueOf(net.minecraft.core.registries.BuiltInRegistries.BLOCK
-                                .getKey(state.getBlock()));
-                        matches.add(new Placement(x, y, z, base, ""));
-                        if (matches.size() >= maxBlocks) {
-                            truncated = true;
-                            break outer;
-                        }
-                    }
-                }
-            }
+        var scope = new ResumePages.Scope(player.getUUID().toString(), m.worldId, taskId, region, m.version,
+                version, mode, m.permissionVersion(), box.display());
+        boolean first = !args.has("cursor") && Json.integer(args,"offset",0)==0;
+        if (!first) {
+            resumePages.read(scope,box,args,out,() -> { throw new IllegalArgumentException("缺少恢复游标"); });
+            sendQueryResult(player,Json.str(out,"requestId",""),out);
+            return;
         }
-        out.addProperty("source", source);
-        out.addProperty("scannedColumns", scannedColumns);
-        out.addProperty("unloadedColumns", unloadedColumns);
-        out.addProperty("truncated", truncated);
-        if (source.equals("world") && matches.isEmpty()) {
-            out.addProperty("hint", unloadedColumns > 0
-                    ? "该区域有 " + unloadedColumns + " 列区块未加载：请先靠近，或用 load_world 加载后再读"
-                    : "该区域真实世界没有非空气方块");
+        boolean archive = store.confirmed(m,version);
+        if (!mode.equals("world") && (archive || mode.equals("archive"))) {
+            if (!archive && version>0) throw new IllegalStateException("指定归档不存在，不会自动扫描世界");
+            var snapshot = loadAsync(m,version).thenApplyAsync(rows -> new ResumePages.Snapshot(
+                    rows.stream().filter(p -> box.contains(p.x,p.y,p.z)).toList(),"archive",0,0,false),archiveIO);
+            enqueueArchive(player,m,out,deadline -> {
+                if (!box.display().equals(regionFilter(m,args).display())) throw new IllegalStateException("恢复范围已变化");
+                if (!snapshot.isDone()) return false;
+                resumePages.read(scope,box,args,out,snapshot::join);
+                return true;
+            });
+            return;
         }
-        int offset = Math.max(0, Json.integer(args, "offset", 0));
-        int limit = Math.max(1, Math.min(8192, Json.integer(args, "limit", 4096)));
-        int start = Math.min(offset, matches.size());
-        int end = start + Math.min(limit, matches.size() - start);
-        JsonArray blocks = new JsonArray();
-        for (int i = start; i < end; i++) {
-            Placement p = matches.get(i);
-            JsonArray one = new JsonArray();
-            one.add(p.x);
-            one.add(p.y);
-            one.add(p.z);
-            one.add(p.state == null || p.state.isBlank()
-                    ? p.block : p.block + "[" + p.state + "]");
-            blocks.add(one);
-        }
-        out.add("blocks", blocks);
-        out.addProperty("version", m.version);
-        out.addProperty("count", blocks.size());
-        out.addProperty("total", matches.size());
-        out.addProperty("offset", start);
-        out.addProperty("nextOffset", end);
-        out.addProperty("hasMore", end < matches.size());
-        out.addProperty("regionId", region == null ? m.activeRegionId : region.id);
-        if (filter != null) {
-            out.add("bounds", Json.GSON.toJsonTree(filter.toArray()));
-        }
+        if (version!=m.version) throw new IllegalArgumentException("无法从当前世界恢复旧版本");
+        int max = Math.max(1,Math.min(BuilderConfig.maxLoadedWorldBlocks(),Json.integer(args,"maxBlocks",400000)));
+        var scan = new ResumePages.WorldScan(player.serverLevel(),box,max);
+        enqueueArchive(player,m,out,deadline -> {
+            if (!box.display().equals(regionFilter(m,args).display())) throw new IllegalStateException("恢复范围已变化");
+            var snapshot = scan.advance(deadline);
+            if (snapshot==null) return false;
+            out.addProperty("reads",scan.reads());
+            resumePages.read(scope,box,args,out,() -> snapshot);
+            return true;
+        });
     }
 
-    /** 列出有归档方块图的版本，供回滚前选择。 */
     private void queryListVersions(String taskId, JsonObject out) {
         BuildMemory m = memories.get(taskId);
-        if (m == null) {
-            out.addProperty("error", "任务记忆不存在：" + taskId);
-            return;
-        }
         JsonArray versions = new JsonArray();
-        for (int v = 0; v <= m.version; v++) {
-            if (!loadPlacements(taskId, v).isEmpty()) {
-                versions.add(v);
-            }
-        }
+        for (var v : m.versions) if (v.archived && v.version <= m.version
+                && v.archiveHash!=null && v.archiveHash.length()==64
+                && store.hasArchive(taskId, v.version)) versions.add(v.version);
         out.add("versions", versions);
         out.addProperty("current", m.version);
     }
 
-    /** 回滚：把指定版本的方块图重新排进写入队列，逐 tick 覆盖回去。 */
-    private void queryRevert(String taskId, String payload, JsonObject out) {
-        BuildMemory m = memories.get(taskId);
-        if (m == null) {
-            out.addProperty("error", "任务记忆不存在：" + taskId);
+    private void queryRevert(ServerPlayer player, BuildMemory m, String payload, JsonObject out) {
+        JsonObject args = parseObject(payload);
+        int target = Json.integer(args, "version", m.version - 1);
+        if (target < 0 || target >= m.version || commits.busy(m.taskId) || !store.confirmed(m, m.version)
+                || target > 0 && !store.confirmed(m, target)) {
+            throw new IllegalArgumentException("请等待事务结束并指定更早的目标版本");
+        }
+        Bounds box = regionFilter(m, args);
+        String region = Json.str(args, "regionId", m.activeRegionId);
+        String scope = m.worldId + "|" + m.taskId + "|" + m.permissionVersion() + "|" + region
+                + "|" + box.display() + "|" + m.version + "|" + target;
+        var current = loadAsync(m,m.version);
+        var previous = loadAsync(m,target);
+        var reader = new java.util.function.Function<Placement,String>() {
+            @Override public String apply(Placement p) {
+                BlockPos pos = new BlockPos(p.x,p.y,p.z);
+                ServerLevel level = player.serverLevel();
+                // 方块图不含容器数据。不能直接清除可能有玩家物品的方块。
+                return !level.isLoaded(pos) || level.getBlockEntity(pos)!=null ? null : actual(level,p);
+            }
+        };
+        var candidate = current.thenCombineAsync(previous,(now,old) ->
+                new ArchiveChecks.RevertJob(now,old,box,scope,reader),archiveIO);
+        boolean confirm = Json.bool(args,"confirm",false);
+        String requested = Json.str(args,"previewHash","");
+        enqueueArchive(player,m,out,new LongPredicate() {
+            private CompletableFuture<PreparedRevert> prepared;
+
+            @Override public boolean test(long deadline) {
+                if (!box.display().equals(regionFilter(m,args).display())) throw new IllegalStateException("回滚范围已变化");
+                if (!candidate.isDone()) return false;
+                if (prepared == null) {
+                    var job = candidate.join();
+                    if (!job.advance(deadline)) return false;
+                    // 只有现场读取在服务器线程执行，排序、全量哈希和编码只使用已采集的快照。
+                    int capacity = BuilderConfig.maxPendingSubmitBlocks();
+                    prepared = CompletableFuture.supplyAsync(() -> {
+                        var plan = job.report();
+                        boolean valid = confirm && !requested.isBlank() && plan.delta().size() <= capacity
+                                && requested.equals(Json.str(plan.report(),"previewHash",""));
+                        return new PreparedRevert(plan,valid ? CommitProtocol.split(plan.delta()) : List.of());
+                    },archiveIO);
+                }
+                if (!prepared.isDone()) return false;
+                finishRevert(player,m,args,out,target,region,prepared.join());
+                return true;
+            }
+        });
+    }
+
+    private record PreparedRevert(ArchiveChecks.Revert plan, List<CommitProtocol.Batch> batches) {}
+
+    private void finishRevert(ServerPlayer player, BuildMemory m, JsonObject args, JsonObject out, int target,
+                              String region, PreparedRevert prepared) {
+        var plan = prepared.plan();
+        plan.report().entrySet().forEach(e -> out.add(e.getKey(), e.getValue()));
+        out.addProperty("baseVersion", m.version);
+        out.addProperty("targetVersion", target);
+        if (!Json.bool(args, "confirm", false)) return;
+        if (!out.has("previewHash") || !Json.str(out, "previewHash", "").equals(Json.str(args, "previewHash", ""))) {
+            out.addProperty("error", "存在冲突、无差量或预演已过期，未执行回滚");
             return;
         }
-        JsonObject args = Json.GSON.fromJson(payload, JsonObject.class);
-        int target = args == null ? -1 : Json.integer(args, "version", -1);
-        if (target < 0) {
-            target = Math.max(0, m.version - 1);
-        }
-        List<Placement> placements = loadPlacements(taskId, target);
-        if (placements.isEmpty()) {
-            out.addProperty("error", "v" + target + " 没有可用的方块图，无法回滚");
+        var batches = prepared.batches();
+        int capacity = BuilderConfig.maxPendingSubmitBlocks();
+        if (batches.isEmpty() || plan.delta().size() > capacity) {
+            out.addProperty("error", "回滚超出容量或容量已变化，请按区域重新预演");
+            out.addProperty("code", "SPLIT_REQUIRED");
+            out.addProperty("capacity", capacity);
+            out.addProperty("accepted", 0);
             return;
         }
-        CommitJob job = commitJobs.computeIfAbsent(taskId,
-                id -> new CommitJob(id, m.dimension));
-        for (Placement p : placements) {
-            String full = p.state == null || p.state.isBlank()
-                    ? p.block : p.block + "[" + p.state + "]";
-            job.pending.put(commitSortKey(p.x, p.y, p.z),
-                    new CommitBlock(p.x, p.y, p.z, full));
-        }
-        job.total += placements.size();
-        job.last = true;
-        job.summary = "回滚到 v" + target;
-        m.version++;
-        out.addProperty("revertedTo", target);
-        out.addProperty("queued", placements.size());
-        out.addProperty("note", "方块按 blocksPerTick 排队写入；用 get_build_status 确认是否完成");
-    }
-
-    private void finishCommitJob(CommitJob job) {
-        BuildMemory m = memories.get(job.taskId);
-        if (m == null) {
-            return;
-        }
-        m.dimension = job.dimension;
-        // 归档：把本次实际写入的方块并入上一版本完整方块图。外部提交链路此前从不归档，
-        // 导致 resume / 物品 UI 局部预览 / 回滚 / 版本列表读到的方块图永远为空。
-        List<Placement> merged = mergePlacements(loadPlacements(job.taskId, m.version), job.committed);
-        m.version++;
-        savePlacements(job.taskId, m.version, merged);
-        m.status = "DONE";
-        m.stage = "外部 Agent 提交完成";
-        m.blocksPlacedTotal += job.written;
-        m.linkMode = "external";
-        BuildRegion region = m.region(job.regionId);
-        if (region != null) {
-            region.blocksPlaced += job.written;
-            if (!BuildRegion.DONE.equals(region.status)) {
-                region.status = BuildRegion.IN_PROGRESS;
-            }
-            region.touch();
-            m.stage = "已提交 · " + region.name;
-        }
-        if (!job.summary.isBlank()) {
-            m.notes = job.summary;
-            m.addInstruction("外部 Agent", job.summary);
-        }
-        saveMemory(m);
-        markDirty(job.taskId);
-        // 归档方块图与任务记忆都已落盘，才关闭并删除 WAL。
-        // 此后即使世界回滚到 autosave，也能用归档 + reconcile 确定性补差。
-        if (job.journal != null) {
-            job.journal.done(m.version, job.written);
-        }
-        job.durable = true;
-        StringBuilder report = new StringBuilder()
-                .append("外部 Agent 建造完成 v").append(m.version).append("：实际写入 ")
-                .append(job.written).append(" 格 / 收到 ").append(job.total).append(" 格");
-        if (job.failedState > 0) {
-            report.append("，状态解析失败 ").append(job.failedState).append(" 格");
-            if (!job.sampleRaw.isBlank()) {
-                report.append("（示例 ").append(job.sampleRaw).append("）");
+        BuildClaim own = claims.byTask(m.taskId);
+        var h = new CommitProtocol.Header(UUID.randomUUID().toString(), m.taskId, m.project(), m.worldId,
+                m.dimension, region, m.permissionVersion(), own == null ? "" : own.id, m.version, 0,
+                batches.size(), plan.delta().size(), plan.deltaHash(), "回滚到 v" + target, plan.beforeHash());
+        for (var batch : batches) {
+            var result = commits.receive(m, player.getUUID().toString(), h, batch, capacity,
+                    BuilderConfig.SAVE_PLACEMENTS.getAsBoolean());
+            if (result != null) {
+                result.entrySet().forEach(e -> out.add(e.getKey(), e.getValue()));
+                break;
             }
         }
-        if (job.vanished > 0) {
-            report.append("，写入后消失 ").append(job.vanished).append(" 格");
-        }
-        if (job.forbiddenSkipped > 0) {
-            report.append("，禁建区拦截 ").append(job.forbiddenSkipped).append(" 格");
-        }
-        if (job.outsideRegion > 0) {
-            report.append("，区域外拦截 ").append(job.outsideRegion).append(" 格");
-        }
-        if (!job.pending.isEmpty()) {
-            report.append("，仍有 ").append(job.pending.size()).append(" 格未写入");
-        }
-        report.append("（客户端建模与渲染，0 次模型调用）");
-        log(job.taskId, "提交", "INFO", report.toString());
-        if (job.written == 0 && job.total > 0) {
-            log(job.taskId, "提交", "ERROR",
-                    "收到 " + job.total + " 格但一格都没写进世界：检查上面那条日志里的"
-                            + "「状态解析失败 / 未写入」与首个方块示例");
-        }
-        pushState(m, false, null);
+        if (!out.has("commitId")) commits.status(m, h.commitId()).entrySet()
+                .forEach(e -> out.add(e.getKey(), e.getValue()));
+        out.addProperty("preview", false);
     }
 
-    /** 把本次提交的方块并入上一版本方块图：同坐标覆盖，air 表示删除。结果按坐标去重。 */
-    private static List<Placement> mergePlacements(List<Placement> previous, List<CommitBlock> committed) {
-        Map<Long, Placement> map = new LinkedHashMap<>();
-        for (Placement p : previous) {
-            if (p == null) {
-                continue;
-            }
-            p.normalize();
-            map.put(p.key(), p);
-        }
-        for (CommitBlock c : committed) {
-            String full = c.fullState();
-            int bracket = full.indexOf('[');
-            String base = bracket > 0 ? full.substring(0, bracket) : full;
-            String state = bracket > 0 && full.endsWith("]")
-                    ? full.substring(bracket + 1, full.length() - 1) : "";
-            Placement p = new Placement(c.x(), c.y(), c.z(), base, state);
-            if ("minecraft:air".equals(base)) {
-                map.remove(p.key());
-            } else {
-                map.put(p.key(), p);
-            }
-        }
-        return new ArrayList<>(map.values());
-    }
-
-    private static net.minecraft.server.level.ServerLevel resolveAnyLevel(
-            MinecraftServer server, String dimension) {
-        try {
-            var key = net.minecraft.resources.ResourceKey.create(
-                    net.minecraft.core.registries.Registries.DIMENSION,
-                    net.minecraft.resources.ResourceLocation.parse(dimension));
-            var level = server.getLevel(key);
-            return level == null ? server.overworld() : level;
-        } catch (Exception e) {
-            return server.overworld();
-        }
-    }
-
-    /**
-     * 玩家掉线 / 退出：立刻回收其名下所有空间认领，而不是等 300 秒租约到期。
-     *
-     * <p>实测问题：客户端重启后 agentId 变了，旧认领仍以 ACTIVE 占着空间，
-     * QA 的新认领只能排在一个已经死掉的 Agent 后面。这里按任务归属即时释放并晋升排队者。
-     * 未完成提交不受影响 —— WAL 已经落盘，重启后会自动补写。
-     */
+    /** 仅释放没有在途事务的租约。进行中的事务保留范围，恢复后仍需核对原身份和权限。 */
     public void onPlayerLogout(Player player) {
         if (server == null || player == null) {
             return;
         }
         String uuid = player.getUUID().toString();
+        archiveQueries.removeIf(job -> job.player()==player);
+        routes.removeIf(job -> job.owner().equals(player.getUUID()));
+        surveys.removeIf(job -> job.owner().equals(player.getUUID()));
         long now = System.currentTimeMillis();
         List<BuildClaim> mine = new ArrayList<>();
         for (BuildClaim claim : claims.all()) {
             BuildMemory m = memories.get(claim.taskId);
-            if (m != null && uuid.equals(m.ownerUuid)) {
+            if (m != null && uuid.equals(m.ownerUuid) && !commits.busy(m.taskId)) {
                 mine.add(claim);
             }
         }
@@ -2971,7 +2428,7 @@ public final class AgentManager {
             List<BuildClaim> promoted = new ArrayList<>();
             claims.release(claim.id, claim.taskId, "owner_offline", now, promoted);
             log(claim.taskId, "认领", "WARN", "玩家离线，认领 " + claim.id
-                    + " 已即时释放（不必等租约到期）；未完成提交由 WAL 在重启后补写");
+                    + " 已释放");
             for (BuildClaim up : promoted) {
                 if (memories.containsKey(up.taskId)) {
                     log(up.taskId, "认领", "INFO", "空间已腾出，排队认领 " + up.id + " 晋升为 ACTIVE");
@@ -2987,17 +2444,25 @@ public final class AgentManager {
             return;
         }
         tickCounter++;
-        tickClientCommits(currentServer);
+        tickArchives();
+        tickRoutes();
+        tickSurveys();
+        if (tickCounter % 200 == 0) resumePages.expire(System.currentTimeMillis());
+        commits.tick(BuilderConfig.globalBlocksPerTick(), BuilderConfig.BLOCKS_PER_TICK.getAsInt(),
+                System.nanoTime() + BuilderConfig.writeBudgetMs() * 1_000_000L);
         // 每秒巡检一次租约：崩掉/退出的 Agent 到期自动让出空间，排队者立刻顶上
         if (tickCounter % 20 == 0 && claims.size() > 0) {
             long now = System.currentTimeMillis();
-            for (BuildClaim expired : claims.expire(now)) {
+            for (BuildClaim expired : claims.expire(now, commits::busy)) {
                 if (memories.containsKey(expired.taskId)) {
                     log(expired.taskId, "认领", "WARN", "Agent " + expired.agentId + " 租约到期，认领 "
                             + expired.id + " 已自动释放，空间让给排队者");
                     markDirty(expired.taskId);
                 }
             }
+        }
+        if (tickCounter % 10 == 0) for (BuildMemory m : memories.values()) {
+            if (m.progress != null && commits.busy(m.taskId)) dirtyStates.add(m.taskId);
         }
         if (tickCounter % 5 == 0 && !dirtyStates.isEmpty()) {
             for (String taskId : dirtyStates) {
@@ -3010,9 +2475,7 @@ public final class AgentManager {
         }
         if (tickCounter % 100 == 0) {
             for (BuildMemory m : memories.values()) {
-                if (m.dirty) {
-                    saveMemory(m);
-                }
+                flushDirty(m);
                 updateItemPointer(m);
             }
         }

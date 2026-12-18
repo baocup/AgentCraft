@@ -7,11 +7,21 @@ package baocup.builder.agent;
  * 旧版 gzip 存档只有 x/y/z/block，新增字段反序列化后为 null，统一由 normalize()/signature() 兜底。
  */
 public final class Placement {
+    public transient boolean sampledWorld;
     public int x;
     public int y;
     public int z;
     /** 纯方块 id，如 minecraft:oak_door；实体占位用 minecraft:air。 */
     public String block;
+    /** 旧归档没有这些字段。before 为该坐标第一次纳入项目时的状态。 */
+    public String before;
+    public String regionId;
+    public int version;
+
+    public boolean air() {
+        return "minecraft:air".equals(block) || "minecraft:cave_air".equals(block)
+                || "minecraft:void_air".equals(block) || "air".equals(block);
+    }
     /** BlockState 属性串，如 "facing=north,half=lower,hinge=left"；空表示默认状态。 */
     public String state;
     /** 白名单 NBT 的 JSON 表示，空表示无 BlockEntity 数据。 */

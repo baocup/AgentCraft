@@ -28,11 +28,15 @@ import com.google.gson.JsonParser;
 import baocup.builder.BuilderConfig;
 import baocup.builder.BuilderMod;
 import baocup.builder.agent.AgentTools;
+import baocup.builder.agent.CommitProtocol;
+import baocup.builder.memory.AtomicFiles;
 import baocup.builder.agent.McpServer;
 import baocup.builder.agent.Placement;
 import baocup.builder.agent.ShapeLanguage;
+import baocup.builder.agent.StructureCheck;
 import baocup.builder.agent.TerrainSurvey;
 import baocup.builder.agent.ToolExecutor;
+import baocup.builder.agent.ToolResults;
 import baocup.builder.agent.VoxelWorld;
 import baocup.builder.agent.component.ComponentContext;
 import baocup.builder.agent.component.Components;
@@ -61,8 +65,6 @@ import net.neoforged.neoforge.network.PacketDistributor;
  */
 public final class ClientBuildHost {
     public static final ClientBuildHost INSTANCE = new ClientBuildHost();
-    /** 单包最多多少格方块，留足余量给 1 MiB 协议上限。 */
-    private static final int BATCH_BLOCKS = 4096;
     /**
      * 按 taskId 分槽的串行执行器：同一任务恒定落在同一槽（严格串行，杜绝并发乱序覆盖），
      * 不同任务可并行，线程数固定不随任务数增长。
@@ -92,7 +94,10 @@ public final class ClientBuildHost {
     /** 多 Agent 身份表：agentId → 专属 taskId；一个 Agent 独占一个任务，互不踩踏。 */
     private AgentRegistry agents = new AgentRegistry(null);
     private final Map<String, ClientState> states = new ConcurrentHashMap<>();
-    private final Queue<Runnable> mainQueue = new ConcurrentLinkedQueue<>();
+    private final ToolResults.Reports reports = new ToolResults.Reports();
+    private final RequestQueue mainQueue = new RequestQueue();
+    private final Set<String> editing = ConcurrentHashMap.newKeySet();
+    private final ArrayDeque<Runnable> terrainJobs = new ArrayDeque<>();
     /** 动作日志按 taskId 分组：不同手杖对应不同任务，日志不能互相串。 */
     private final Map<String, ConcurrentLinkedDeque<ClientState.LogItem>> logsByTask =
             new ConcurrentHashMap<>();
@@ -100,13 +105,15 @@ public final class ClientBuildHost {
     private int callSeq;
     /** 等待服务端回包的世界查询；key 是 requestId。 */
     private final Map<String, CompletableFuture<JsonObject>> pendingQueries = new ConcurrentHashMap<>();
+    private final Map<String, String> queryTasks = new ConcurrentHashMap<>();
     /** 超大查询结果的分块重组缓冲：requestId → 已收到的前序块（last 块到达后拼接并移除）。 */
     private final Map<String, StringBuilder> partialQueryResults = new ConcurrentHashMap<>();
-    private final Map<String, Integer> resumeTotals = new ConcurrentHashMap<>();
+    private final Map<String, Integer> expectedSeq = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger querySeq =
             new java.util.concurrent.atomic.AtomicInteger();
     /** 外部 Agent 请求设定范围后，等服务端把坐标写回物品 NBT 再回执。 */
     private PendingBounds pendingBounds;
+    private long lastSync;
 
     private ClientBuildHost() {
     }
@@ -116,17 +123,11 @@ public final class ClientBuildHost {
         // 服务端认领可以直接续租，不会留下死 Agent 把后来者挡在队列里。
         var mc = net.minecraft.client.Minecraft.getInstance();
         agents = new AgentRegistry(mc.gameDirectory.toPath());
-        AgentRegistry.Slot previous = agents.latest();
-        if (previous != null && !previous.taskId.isBlank()) {
-            BuilderMod.LOGGER.info("[建造] 已恢复 {} 个外部 Agent 身份，最近一个是 {} / 任务 {} / 认领 {}",
-                    agents.size(), previous.agentId, previous.taskId,
-                    previous.claimId.isBlank() ? "无" : previous.claimId);
-        }
         if (!BuilderConfig.mcpEnabled()) {
             BuilderMod.LOGGER.info("[建造] 客户端 MCP 已关闭（mcpEnabled=false）");
             return;
         }
-        server = new McpServer(BuilderConfig.mcpToken(), this::tools, this::callTool);
+        server = new McpServer(BuilderConfig.mcpToken(), baocup.builder.agent.ToolCatalog::list, this::callTool);
         try {
             server.start(BuilderConfig.mcpHost(), BuilderConfig.mcpPort());
             BuilderMod.LOGGER.info("[建造] 本地 MCP 已监听 http://{}:{}/mcp"
@@ -144,13 +145,7 @@ public final class ClientBuildHost {
             server.stop();
             server = null;
         }
-        sessions.clear();
-        states.clear();
-        // 客户端退出即所有 Agent 掉线；服务端认领靠租约到期自动回收，不会永久占空间
-        agents.clear();
-        RegionPreviewRenderer.clear();
-        mainQueue.clear();
-        logsByTask.clear();
+        disconnect();
         synchronized (pools) {
             for (int i = 0; i < pools.length; i++) {
                 if (pools[i] != null) {
@@ -161,16 +156,46 @@ public final class ClientBuildHost {
         }
     }
 
+    /** 登出时保留磁盘快照，清除上个世界的视图、队列、分片和租约状态。 */
+    public void disconnect() {
+        agents.suspend();
+        sessions.forEach((task, session) -> {
+            if (editing.contains(task)) return; // 修改操作完成回调仍会保存其原世界的快照。
+            try { persistDraft(session); }
+            catch (RuntimeException ex) { BuilderMod.LOGGER.error("保存离线草稿失败 {}", task, ex); }
+        });
+        sessions.clear();
+        states.clear();
+        editing.clear();
+        if (pendingBounds != null) pendingBounds.future.complete(error("客户端已断开"));
+        pendingBounds = null;
+        pendingQueries.values().forEach(q -> q.complete(error("客户端已断开，事务请按编号查询")));
+        pendingQueries.clear();
+        queryTasks.clear();
+        expectedSeq.clear();
+        partialQueryResults.clear();
+        RegionPreviewRenderer.clear();
+        while (!terrainJobs.isEmpty()) terrainJobs.removeFirst().run();
+        mainQueue.clear();
+        logsByTask.clear();
+        reports.clear();
+    }
+
     public void onState(ClientState state) {
         if (state == null || state.taskId == null || state.taskId.isBlank()) {
             return;
         }
         states.put(state.taskId, state);
+        if (state.commit != null) acknowledge(state.commit);
         Session current = sessions.get(state.taskId);
-        if (current != null && (!current.regionId.equals(state.activeRegionId)
-                || current.forbiddenSignature != forbiddenSignature(state))) {
-            sessions.remove(state.taskId);
-            logLine(state.taskId, "区域或禁建区已变化，旧局部会话已卸载");
+        if (current != null && !current.matches(state)) {
+            if (editing.contains(state.taskId) || hasUnsubmitted(current)) {
+                current.draft.frozen = true;
+                logLine(state.taskId, "选区或权限已变化，已保留并冻结草稿，可 export_draft");
+            } else sessions.remove(state.taskId, current);
+        } else if (current != null && current.draft.pending == null && state.version > current.draft.version) {
+            if (editing.contains(state.taskId) || hasUnsubmitted(current)) current.draft.frozen = true;
+            else sessions.remove(state.taskId, current);
         }
     }
 
@@ -184,16 +209,16 @@ public final class ClientBuildHost {
 
     /** 客户端每 tick 驱动：主线程队列 + 日志裁剪。 */
     public void tick() {
-        Runnable task;
-        int guard = 0;
-        while ((task = mainQueue.poll()) != null && guard++ < 64) {
-            try {
-                task.run();
-            } catch (Exception e) {
-                BuilderMod.LOGGER.warn("[建造] 客户端 MCP 任务异常：{}", e.toString());
-            }
-        }
+        mainQueue.drain(64, ex -> BuilderMod.LOGGER.warn("[建造] 客户端 MCP 任务异常", ex));
         checkPendingBounds();
+        if (!terrainJobs.isEmpty()) terrainJobs.removeFirst().run();
+        HeldItem wand = held();
+        long now = System.currentTimeMillis();
+        if (wand != null && wand.taskId() != null && !wand.taskId().isBlank()
+                && !states.containsKey(wand.taskId()) && now-lastSync > 2000) {
+            lastSync = now;
+            PacketDistributor.sendToServer(new ModPackets.C2SAction(wand.taskId(), "sync", "{}"));
+        }
     }
 
     /** 服务端应用坐标后会同步物品 NBT；每 tick 检查一次，成功就立刻回执给 Agent。 */
@@ -230,16 +255,18 @@ public final class ClientBuildHost {
         if (held.bounds() == null) {
             return;
         }
-        if (!sameBounds(held.bounds().toArray(), pending.target)) {
+        ClientState confirmed = states.get(pending.taskId);
+        if (confirmed == null || confirmed.rootBounds()==null || !dimension().equals(confirmed.dimension)
+                || !sameBounds(confirmed.rootBounds().toArray(),pending.target)
+                || !sameBounds(held.bounds().toArray(), pending.target)) {
             return;
         }
         pendingBounds = null;
-        sessions.remove(pending.taskId);
         JsonObject out = new JsonObject();
         out.addProperty("approved", true);
         out.add("bounds", Json.GSON.toJsonTree(pending.target));
         out.addProperty("volume", Bounds.fromArray(pending.target).volume());
-        out.addProperty("note", "范围已生效，本地 VoxelWorld 已重置为新范围");
+        out.addProperty("note", "根区已同步，请用 get_context 核对当前聚焦区");
         pending.future.complete(out);
         logLine(pending.taskId, "范围已生效 " + describe(pending.target)
                 + (pending.reason.isBlank() ? "" : "：" + pending.reason));
@@ -281,391 +308,11 @@ public final class ClientBuildHost {
     // MCP 工具
     // ------------------------------------------------------------------
 
-    private JsonArray tools() {
-        JsonArray array = new JsonArray();
-        // 本地建模工具（read_state / list_materials / place_blocks / draw_shape / remove_blocks / capture）
-        // 已是 MCP 原生形式，直接并入；agentId 由下方统一注入。
-        array.addAll(AgentTools.definitions());
-        array.add(tool("agent_register",
-                "注册一个 Agent，取得 agentId 与专属 taskId。多个 Agent 可并行建造，数量不设上限："
-                        + "每个 Agent 独占一个任务，因此各有独立的局部世界、区域树、聚焦区与提交队列，互不踩踏。"
-                        + "留空 taskId 新建专属任务，并继承玩家手杖当前选定的总根区（对 agent 只读）——"
-                        + "玩家须先手持手杖左键两点选好总根区；注册任务建模前要 claim_bounds。"
-                        + "单 Agent 简单建造无需注册：手持手杖并省略 agentId 即可直接使用当前任务。"
-                        + "传 taskId 可独占复用手杖已建立的任务，已被别的 Agent 占用则拒绝。"
-                        + "注册后每个工具调用都带上 agentId；不带 agentId 则回退到玩家手持手杖的单人链路。",
-                """
-                        {"type":"object","properties":{
-                          "name":{"type":"string","description":"Agent 名字，便于日志与 list_agents 区分"},
-                          "taskId":{"type":"string","description":"可选：独占复用已有任务；留空则新建专属任务"}
-                        }}"""));
-        array.add(tool("agent_heartbeat",
-                "Agent 心跳：刷新活跃时间，并在已认领时顺带续租（等价 renew_claim）。"
-                        + "建议每 30~60 秒调用一次；租约到期未续租，认领会被自动释放、空间让给排队者。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string"},
-                          "leaseSeconds":{"type":"integer","description":"续租秒数，默认取配置 claimLeaseSeconds"}
-                        },"required":["agentId"]}"""));
-        array.add(tool("agent_leave",
-                "注销 Agent：释放它的全部认领并晋升排队者，清掉本地会话。"
-                        + "已提交到世界的方块保留，接手的 Agent 用 resume 载入继续建。"
-                        + "还有未提交改动时会被拒绝，确要放弃传 force=true。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string"},
-                          "force":{"type":"boolean","description":"true=放弃未提交改动强行注销"}
-                        },"required":["agentId"]}"""));
-        array.add(tool("list_agents",
-                "列出全部在线 Agent：agentId / 名字 / taskId / claimId / 空闲秒数 / 本地格数 / 是否有未提交改动。"
-                        + "用于多 Agent 协作时查看谁在建哪块、谁还占着空间。",
-                "{\"type\":\"object\",\"properties\":{}}"));
-        array.add(tool("claim_bounds",
-                "在玩家总根区下认领一块建造空间，自动创建（或复用）一个一级子区（L1）并聚焦——根区保持不变。"
-                        + "根区由玩家手杖选定、对 agent 只读；认领范围必须完整落在总根区内。"
-                        + "同维度内 ACTIVE 认领的包围盒互不相交，这是「两个 Agent 不会写同一格」的硬保证。"
-                        + "空间被占时传 wait=true 排队（先到先得），排队期间不能 submit_build；"
-                        + "轮询 renew_claim / list_claims 看 state 变 ACTIVE 后即可建模。"
-                        + "认领带租约，必须周期性 renew_claim 或 agent_heartbeat 续租。回执带 regionId（聚焦的一级子区）。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string"},
-                          "bounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6,
-                                    "description":"绝对坐标 [x1,y1,z1,x2,y2,z2]"},
-                          "wait":{"type":"boolean","description":"true=空间被占时排队而不是直接失败"},
-                          "leaseSeconds":{"type":"integer","description":"租约秒数，默认取配置 claimLeaseSeconds"}
-                        },"required":["agentId","bounds"]}"""));
-        array.add(tool("renew_claim",
-                "续租认领（心跳）。返回 state / queuePosition / leaseSecondsLeft；"
-                        + "排队中的认领同样要续租，否则会被判死释放。认领已被回收时报错，需重新 claim_bounds。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string"},
-                          "claimId":{"type":"string","description":"可选，默认本任务的认领"},
-                          "leaseSeconds":{"type":"integer"}
-                        },"required":["agentId"]}"""));
-        array.add(tool("release_claim",
-                "释放认领，把空间让给排队者（立即晋升）。已提交的方块留在世界里；"
-                        + "建完一个区域务必释放，否则别的 Agent 只能一直排队。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string"},
-                          "claimId":{"type":"string","description":"可选，默认本任务的认领"},
-                          "reason":{"type":"string"}
-                        },"required":["agentId"]}"""));
-        array.add(tool("list_claims",
-                "列出全部认领与排队情况：claimId / agentId / taskId / bounds / state(ACTIVE|WAITING) / "
-                        + "queuePosition / 租约剩余秒数。用于判断空间是否空闲、前面排了几个人。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string","description":"可选，仅用于路由到某个任务"}
-                        }}"""));
-        array.add(tool("get_context",
-                "读取目标任务 id、选区与本地建模状态。开始建造前先调它。"
-                        + "多 Agent：带 agentId 读自己的任务；不带则读玩家手持「外部建造手杖」的任务，"
-                        + "返回 held=false 说明既没带 agentId 也没拿手杖。",
-                """
-                        {"type":"object","properties":{
-                          "agentId":{"type":"string","description":"可选：指定要读取的 Agent 任务"}
-                        }}"""));
-        array.add(tool("list_regions",
-                "列出根建造区与所有递归细分区（名称、描述、parentId、状态、进度、边界），并返回 activeRegionId。",
-                "{\"type\":\"object\",\"properties\":{}}"));
-        array.add(tool("create_region",
-                "在父区域内创建细分区；bounds 必须完整位于父区域。默认聚焦新区域，后续建模只载入它。"
-                        + "嵌套最多 2 层：根区→一级子区（L1）→二级子区（L2），二级子区不能再创建子区（会被拒绝）。"
-                        + "claim_bounds 已自动建好一级子区，通常只需在其下再划二级子区。"
-                        + "focus=true 会切换聚焦并卸载旧区本地会话：有未提交增量时会被拒绝，"
-                        + "先 submit_build 落盘再建下一区；只想登记区域不切聚焦就传 focus=false。",
-                """
-                        {"type":"object","properties":{
-                          "parentId":{"type":"string"},"name":{"type":"string"},
-                          "description":{"type":"string"},"focus":{"type":"boolean"},
-                          "force":{"type":"boolean","description":"true=明知有未提交增量仍强行切区（会丢弃这些改动）"},
-                          "bounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6}
-                        },"required":["name","bounds"]}"""));
-        array.add(tool("update_region",
-                "更新区域名称、描述、PLANNED/IN_PROGRESS/DONE 状态、0..100 进度；也可调整非根区域 bounds。"
-                        + "根区（root）玩家专属：agent 不能修改根区的任何字段，只能改一级/二级子区。",
-                """
-                        {"type":"object","properties":{
-                          "id":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},
-                          "status":{"type":"string","enum":["PLANNED","IN_PROGRESS","DONE"]},
-                          "progress":{"type":"integer"},"bounds":{"type":"array","items":{"type":"integer"}}
-                        }}"""));
-        array.add(tool("focus_region",
-                "聚焦一个区域并建立独立局部体素会话；不会加载整个根工程。可直接从 A 区切到 B 区，不必先退出。"
-                        + "退出聚焦回根建造区：传 id=\"root\" 或 root=true。"
-                        + "切换会卸载旧区的本地会话：有未提交增量时会被拒绝，正确顺序是"
-                        + "submit_build 落盘 → get_build_status 等到 done → update_region 标 DONE/100 → 再切下一区；"
-                        + "确实要放弃未提交改动才传 force=true。回执带 previousRegionId 与 commitBusy 提示。",
-                """
-                        {"type":"object","properties":{
-                          "id":{"type":"string","description":"目标区域 id；root 表示退出聚焦回根建造区"},
-                          "root":{"type":"boolean","description":"true 等价于 id=root"},
-                          "force":{"type":"boolean","description":"true=明知有未提交增量仍强行切区（会丢弃这些改动）"}
-                        }}"""));
-        array.add(tool("delete_region",
-                "删除一个非根区域及其全部后代；不会删除已经放入世界的方块。"
-                        + "若删的是当前聚焦区或其祖先，聚焦会回退到父级并卸载本地会话："
-                        + "有未提交增量时会被拒绝，先 submit_build 或传 force=true 放弃。",
-                """
-                        {"type":"object","properties":{
-                          "id":{"type":"string"},
-                          "force":{"type":"boolean","description":"true=明知有未提交增量仍强行删除（会丢弃这些改动）"}
-                        },"required":["id"]}"""));
-        array.add(tool("list_forbidden_zones",
-                "列出所有独立禁建区；禁建区可以超出根建造区。",
-                "{\"type\":\"object\",\"properties\":{}}"));
-        array.add(tool("create_forbidden",
-                "创建独立禁建区。建模时过滤，服务端实际放置时再次强制拦截。",
-                """
-                        {"type":"object","properties":{
-                          "name":{"type":"string"},"description":{"type":"string"},
-                          "bounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6}
-                        },"required":["bounds"]}"""));
-        array.add(tool("delete_forbidden",
-                "按 id 删除禁建区。",
-                "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"));
-        array.add(tool("validate_build",
-                "提交前确定性校验局部体素：区域/禁建区、预期包围盒、X/Z 镜像对称、连通分量与孤立方块；"
-                        + "建筑学校验额外查悬空（floatingBlocks + floatingSamples 给出可修坐标）；"
-                        + "度量层返回 development（土地开发率 developmentRate/regionDevelopmentRate + 构件完整度 "
-                        + "componentCounts/hasWall/hasRoof/hasFloor），取代裸覆盖率。"
-                        + "发现错位、悬空或方向问题时先按可修坐标修正，不要直接提交。",
-                """
-                        {"type":"object","properties":{
-                          "expectedBounds":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6},
-                          "symmetry":{"type":"string","enum":["NONE","X","Z","BOTH"]},
-                          "maxComponents":{"type":"integer","description":"允许的 6 邻接连通分量数，默认不限制"}
-                        }}"""));
-        array.add(tool("request_bounds",
-                "带 agentId 时等价于 claim_bounds：在玩家总根区下认领一块空间并自动建一级子区聚焦（根区玩家专属、agent 不能改）。"
-                        + "不带 agentId 是玩家单人手杖链路：设定手杖根建造范围（绝对世界坐标），写回物品并刷新选区，"
-                        + "成功返回 approved=true 与生效 bounds；status=pending 说明还没同步完，稍后用 get_context 复查。"
-                        + "agent 要施工请用 claim_bounds 认领总根区内的一级子区，不要试图改根区。",
-                """
-                        {"type":"object","properties":{
-                          "bounds":{"type":"array","items":{"type":"integer"},
-                            "description":"[x1,y1,z1,x2,y2,z2] 六个绝对坐标"},
-                          "reason":{"type":"string","description":"为什么需要这个范围，仅写进日志"}
-                        },"required":["bounds"]}"""));
-        array.add(tool("survey_terrain",
-                "一次调用读懂选区原始地形，规划建造前先用它（不要靠 groundSamples 几个点猜地面）。返回："
-                        + "heightmap 每列地表 Y（最高自然地形或既有建筑表面，水/树不计入）、cover 俯瞰覆盖码、"
-                        + "ascii 地形图（海拔色带 + 水域~ / 岩浆! / 树T / 既有建筑#）、elevation 起伏统计、"
-                        + "slope 坡度分布、water/lava/vegetation/structures 分布与范围、sections 两条剖面、"
-                        + "platform 最大近似平整台地（建议基准面 Y、水平范围、挖填土方估算）与 advice 落地建议。"
-                        + "默认读当前聚焦区；root=true 读根区；regionId 读任意已存在区域（无需聚焦）；region 传绝对坐标子范围。"
-                        + "大区域自动按 step 降采样（每格代表 step×step），需要逐格原始方块时再用 read_world。",
-                """
-                        {"type":"object","properties":{
-                          "regionId":{"type":"string"},"root":{"type":"boolean"},
-                          "region":{"type":"array","items":{"type":"integer"},
-                            "description":"可选绝对坐标子范围 [x1,y1,z1,x2,y2,z2]，必须位于根区内"},
-                          "step":{"type":"integer","description":"采样步长，默认按 maxGrid 自动；1=逐列"},
-                          "maxGrid":{"type":"integer","description":"每轴最多采样列数，默认 48，上限 96"},
-                          "tolerance":{"type":"integer","description":"台地平整容差（格），默认 1"},
-                          "detail":{"type":"string","enum":["full","compact"],
-                            "description":"compact 省略数值网格，只留 ASCII 与统计，省 token"},
-                          "scanBudget":{"type":"integer","description":"单次最多读取格数，默认 262144，上限 1048576"}
-                        }}"""));
-        array.add(tool("read_world",
-                "分页读取选区逐格原始非空气方块（绝对坐标 + 方块 id），用于细节核对；"
-                        + "整体地形规划请用 survey_terrain。建造全程可随时自主调用。默认读取当前聚焦区域；root=true 读取根区；"
-                        + "regionId 可检测任意已存在区域（无需先聚焦）；region 传绝对坐标子范围。"
-                        + "hasMore=true 时把 nextCursor 原样带入下一次调用，直到扫描完成。单次扫描预算不等于总量上限。",
-                """
-                        {"type":"object","properties":{
-                          "region":{"type":"array","items":{"type":"integer"},
-                            "description":"可选绝对坐标子范围 [x1,y1,z1,x2,y2,z2]"},
-                          "regionId":{"type":"string"},"root":{"type":"boolean"},
-                          "cursor":{"type":"array","items":{"type":"integer"},"description":"上一响应的 nextCursor [x,y,z]"},
-                          "limit":{"type":"integer","description":"最多返回多少非空气方块，默认 4096，上限 8192"},
-                          "scanBudget":{"type":"integer","description":"单次最多扫描格数，默认 32768，上限 131072"}
-                        }}"""));
-        array.add(tool("get_build_status",
-                "查询服务端该任务的归档版本、状态、实际写入格数与是否仍在写入队列。"
-                        + "submit_build 是异步的，用它确认是否真的完成了。",
-                "{\"type\":\"object\",\"properties\":{}}"));
-        array.add(tool("resume",
-                "按区域分页恢复本地 VoxelWorld：客户端重启、切换聚焦或本地状态丢失后调用，载入后即可在已有建筑上加建。"
-                        + "submit_build 完成即归档完整方块图；若该区域没有归档（例如直接写进世界的旧建筑），"
-                        + "会回退扫描真实世界（仅已加载区块、体积不超过 200 万）作为恢复来源。"
-                        + "默认恢复当前聚焦区；regionId 指定任意区域；hasMore=true 时把 nextOffset 带入下一次调用直到恢复完。",
-                """
-                        {"type":"object","properties":{
-                          "regionId":{"type":"string","description":"要恢复的区域 id，默认当前聚焦区"},
-                          "offset":{"type":"integer","description":"分页起点，默认 0"},
-                          "limit":{"type":"integer","description":"单页方块数，默认 4096，上限 8192"}
-                        }}"""));
-        array.add(tool("list_versions",
-                "列出该任务所有可回滚的归档版本与当前版本，回滚前先用它确认版本号。",
-                "{\"type\":\"object\",\"properties\":{}}"));
-        array.add(tool("revert",
-                "把世界回滚到某个归档版本：方块按 blocksPerTick 排队写回，"
-                        + "之后用 get_build_status 确认完成。不填 version 默认回到上一版。",
-                """
-                        {"type":"object","properties":{
-                          "version":{"type":"integer","description":"目标版本号，留空为上一版"}
-                        }}"""));
-        array.add(tool("submit_build",
-                "把本地建模结果提交给服务器写入世界。几何编译与拍照渲染都已在客户端完成，这一步只发送方块。"
-                        + "**每完成一个可独立成立的建造部分就调用一次**（地基 / 墙体 / 屋顶 / 室内），"
-                        + "不要攒到最后：工具轮用尽或对话中断时本地体素会直接丢失，世界一格都没有。"
-                        + "服务端按区块预算写入；提交后保留当前局部会话，可继续增量加建。",
-                """
-                        {"type":"object","properties":{
-                          "summary":{"type":"string","description":"本轮建造说明"},
-                          "force":{"type":"boolean","description":"true=越过准入背压/上次未落盘门禁强行提交（慎用）"}
-                        }}"""));
-        array.add(tool("submit_admission",
-                "提交前预检背压闸门（不发送方块）：返回 allowed / pendingBlocks / capacity / retryAfterMs，"
-                        + "以及上一次提交是否已 durable 落盘。submit_build 内部也会先过这道闸；"
-                        + "想提前知道现在能不能提交、要等多久，先调它。throttled 时按 retryAfterMs 稍后再 submit_build。",
-                """
-                        {"type":"object","properties":{
-                          "requestedBlocks":{"type":"integer","description":"打算提交多少格，用于估算等待时间，默认按本地未提交量"}
-                        }}"""));
-        array.add(tool("review_build",
-                "主 Agent 验收（多 Agent 分区建造完成后必跑）：跨区检查邻区衔接 / 错位 / 建造质量。"
-                        + "以各任务归档的建造方块为干净数据源（无地形噪声），按当前维度 ACTIVE 认领逐区载入，"
-                        + "返回 regions[]（每区 builtBlocks / floatingBlocks / components / finished / occupiedBounds）"
-                        + "与 seams[]（相邻区接缝：axis / interfaceCoord / alignedColumns / gapColumns / "
-                        + "heightMismatchColumns / maxOffset / samples 可修坐标 / verdict）。"
-                        + "顶层 pass=true 表示接缝对齐、无悬空、各区完工；advice 给出可执行修复建议。"
-                        + "gap>0 的接缝断开派对应子 Agent 补缝，heightMismatch 按 samples.offset 对齐标高，"
-                        + "修复后重跑直到 pass=true，再 capture(mode=world) 人眼复核。通常由主 Agent 调用。",
-                """
-                        {"type":"object","properties":{
-                          "gap":{"type":"integer","description":"邻区间距阈值（格），≤gap 视为相邻做接缝分析，默认 1，上限 8"},
-                          "maxSamples":{"type":"integer","description":"每条接缝最多采样多少列，默认 600"},
-                          "scanBudget":{"type":"integer","description":"归档方块扫描总预算，默认 400000"}
-                        }}"""));
-        array.add(tool("build_component",
-                "语义构件（默认建造路径）：声明意图，系统产出「构造即正确」的几何，自动贴地、闭合、连续。"
-                        + "优先用它而不是手搓 draw_shape：墙基分段台地化不贴山成丝带、陡坡自动切段不留竖洞、"
-                        + "转角列必覆盖、连续女墙 + 步道 + 门塔同高、屋顶闭合、楼梯朝向正确。"
-                        + "type 可选 wall / roof / stair / terrace / tower / arch / room / floor。"
-                        + "通用参数：block（按构件类型映射主材）、palette 对象（wall/roof/roofTrim/floor/trim/foundation/glass/door 等配色）、"
-                        + "footprint=[x1,z1,x2,z2] 或 center=[x,z]+radius 或 path=[[x,z],...] 或 from/to 定位。"
-                        + "wall：path(≥2 点)/h/thick/parapet/walkway/maxStep/base=terrain|level/level/closed/gates/gateWidth/gateHeight；"
-                        + "roof：footprint、style=gable|hip|flat|cone|dome、pitch、overhang、wallTop、gableClosed；"
-                        + "stair：from/to、width、step；terrace：footprint、levels；tower：center、radius、h、crenel；"
-                        + "arch：from/to、span、rise；room：footprint、floorY、h、对称 windows/windowEvery/windowHeight、doorSide/doorWidth；floor：footprint、y、block。"
-                        + "每次调用记入参数化意图日志（落盘），崩溃后可 replay_intents 幂等重建。"
-                        + "结果在本地，核对后 submit_build 落进世界；单次格数超上限会 truncated 并提示拆分。",
-                """
-                        {"type":"object","properties":{
-                          "type":{"type":"string","enum":["wall","roof","stair","terrace","tower","arch","room","floor"]},
-                          "block":{"type":"string","description":"主材方块 id"},
-                          "palette":{"type":"object","description":"分配色；支持 wall/roof/roofTrim/floor/trim/foundation/glass/door/stair/fence/light -> 方块 id",
-                            "properties":{"wall":{"type":"string"},"roof":{"type":"string"},"roofTrim":{"type":"string"},
-                              "floor":{"type":"string"},"trim":{"type":"string"},"foundation":{"type":"string"},
-                              "glass":{"type":"string"},"door":{"type":"string"},"stair":{"type":"string"},
-                              "fence":{"type":"string"},"light":{"type":"string"}}},
-                          "footprint":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,
-                            "description":"[x1,z1,x2,z2] 占地范围"},
-                          "center":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
-                          "radius":{"type":"integer"},
-                          "path":{"type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
-                            "description":"[[x,z],...] 路径点（墙/屋顶脊线）"},
-                          "from":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
-                          "to":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},
-                          "h":{"type":"integer"},"thick":{"type":"integer"},"height":{"type":"integer"},
-                          "floorY":{"type":"integer","description":"room 地板绝对 Y；省略时贴合地形最高列"},
-                          "ceiling":{"type":"boolean","description":"room 是否封闭天花，默认 true"},
-                          "windows":{"type":"boolean","description":"room 是否按间隔生成对称窗户，默认 true"},
-                          "windowEvery":{"type":"integer","minimum":1,"description":"窗户间隔，默认 3"},
-                          "windowHeight":{"type":"integer","minimum":1,"description":"窗户高度，默认 1"},
-                          "doorSide":{"type":"string","enum":["north","south","east","west"],"description":"门所在外墙，默认 south"},
-                          "doorWidth":{"type":"integer","minimum":1,"description":"门洞宽度；默认 2，会生成完整双扇门"},
-                          "doorHeight":{"type":"integer","minimum":2,"maximum":2,"description":"原版门固定为 2 格高"},
-                          "style":{"type":"string","enum":["gable","hip","flat","cone","dome"],"description":"屋顶样式，默认 gable"},
-                          "pitch":{"type":"number"},"overhang":{"type":"integer","minimum":0},"wallTop":{"type":"integer"},
-                          "gableClosed":{"type":"boolean","description":"style=gable 时是否补齐两端山墙，默认 true"},
-                          "closed":{"type":"boolean"},"parapet":{"type":"boolean"},"walkway":{"type":"boolean"},
-                          "base":{"type":"string","enum":["terrain","level"]},"level":{"type":"integer"},
-                          "maxStep":{"type":"integer"},"gates":{"type":"array"},
-                          "gateWidth":{"type":"integer"},"gateHeight":{"type":"integer"},
-                          "width":{"type":"integer"},"levels":{"type":"integer"},"span":{"type":"integer"},
-                          "rise":{"type":"integer"},"crenel":{"type":"boolean"},"step":{"type":"integer"}
-                        },"required":["type"]}"""));
-        array.add(tool("replay_intents",
-                "幂等重放本任务的参数化意图日志（build_component 逐次记录、已落盘）：崩溃重启或本地丢失后，"
-                        + "不必靠记忆重建，直接重放即可确定性收敛到同一几何。重放是覆盖式的，可反复调用。"
-                        + "结果在本地，核对后 submit_build 落进世界。返回 replayed / failed / byType / errors。",
-                "{\"type\":\"object\",\"properties\":{}}"));
-        array.add(tool("clear_local",
-                "清空本地体素会话与提交基线（不动服务端世界与已提交版本）。"
-                        + "用于本地体量达上限后重置、或放弃当前未提交草稿重来。"
-                        + "还有未提交改动时需 force=true 才肯清，防止误丢。",
-                """
-                        {"type":"object","properties":{
-                          "force":{"type":"boolean","description":"true=明知有未提交改动仍清空"}
-                        }}"""));
-        array.add(tool("ground_columns",
-                "地形一等公民查询：逐列返回 groundY（地表 Y）/ surface（表面方块 id）/ water（是否水面）/ "
-                        + "tree（是否树冠）以及土方估算，供构件贴地与挖填规划。比 survey_terrain 的粗高度图更精确（1 格分辨率）。"
-                        + "默认读当前聚焦区；root=true 读根区；region 传绝对坐标子范围。受 maxLoadedWorldBlocks 收敛。",
-                """
-                        {"type":"object","properties":{
-                          "region":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6},
-                          "root":{"type":"boolean"},"regionId":{"type":"string"},
-                          "step":{"type":"integer","description":"采样步长，默认 1=逐列"},
-                          "maxColumns":{"type":"integer","description":"最多返回多少列"}
-                        }}"""));
-        array.add(tool("load_world",
-                "强制加载指定范围的区块（getChunk require=true），让 resume / read_world / survey_terrain / capture(world) "
-                        + "能读到原本未加载的地形。拍照或恢复前若回执提示 unloadedColumns>0，先调它再重试。"
-                        + "受 maxLoadedWorldBlocks 与区块数上限约束，超限会拒绝并提示缩小范围。",
-                """
-                        {"type":"object","properties":{
-                          "region":{"type":"array","items":{"type":"integer"},"minItems":6,"maxItems":6,
-                            "description":"[x1,y1,z1,x2,y2,z2] 要加载的范围"},
-                          "root":{"type":"boolean"},"regionId":{"type":"string"}
-                        }}"""));
-        array.add(tool("reconcile",
-                "对账：比较本地意图/体素与服务端归档/真实世界，列出缺失与多余，供崩溃后 diff(intent, world) 修复。"
-                        + "返回差异坐标与补差建议；通常配合 replay_intents 或 resume 使用。",
-                """
-                        {"type":"object","properties":{
-                          "regionId":{"type":"string"},"root":{"type":"boolean"},
-                          "maxBlocks":{"type":"integer","description":"最多对账多少格"}
-                        }}"""));
-        // 多 Agent：给每个工具统一补上 agentId，外部 Agent 才能把调用路由到自己的任务。
-        // 不传 agentId 时仍作用于玩家手持手杖的任务，单人旧用法完全不变。
-        for (JsonElement element : array) {
-            JsonObject schema = element.getAsJsonObject().getAsJsonObject("inputSchema");
-            if (schema == null) {
-                continue;
-            }
-            JsonObject properties = schema.has("properties") && schema.get("properties").isJsonObject()
-                    ? schema.getAsJsonObject("properties") : new JsonObject();
-            if (!properties.has("agentId")) {
-                JsonObject agentId = new JsonObject();
-                agentId.addProperty("type", "string");
-                agentId.addProperty("description", "多 Agent 并行时必填：agent_register 返回的 agentId；"
-                        + "留空则作用于玩家手持手杖的任务");
-                properties.add("agentId", agentId);
-            }
-            schema.add("properties", properties);
-        }
-        return array;
-    }
-
-    private static JsonObject tool(String name, String description, String schema) {
-        JsonObject tool = new JsonObject();
-        tool.addProperty("name", name);
-        tool.addProperty("description", description);
-        JsonObject parsed = Json.GSON.fromJson(schema, JsonObject.class);
-        tool.add("inputSchema", parsed == null ? new JsonObject() : parsed);
-        return tool;
-    }
-
     private JsonObject callTool(String name, JsonObject args) {
-        CompletableFuture<JsonObject> future = new CompletableFuture<>();
-        mainQueue.add(() -> dispatch(name, args, future));
+        JsonObject invalid = baocup.builder.agent.ToolCatalog.validate(name, args);
+        if (invalid != null) return invalid;
+        if ("get_tool_help".equals(name)) return baocup.builder.agent.ToolCatalog.help(Json.str(args, "name", ""));
+        if ("get_request_result".equals(name)) return mainQueue.lookup(args);
         boolean query = switch (name) {
             case "read_world", "survey_terrain", "get_build_status", "resume", "list_versions", "revert",
                     "list_regions", "create_region", "update_region", "delete_region", "focus_region",
@@ -675,12 +322,19 @@ public final class ClientBuildHost {
         };
         int timeout = "resume".equals(name) ? Math.max(60, BuilderConfig.mcpToolTimeoutSeconds())
                 : query ? 20 : Math.max(30, BuilderConfig.mcpToolTimeoutSeconds());
+        var ticket = mainQueue.submit(Json.str(args, "agentId", ""), timeout, future -> callWithDetail(name, args, future));
         try {
-            return future.get(timeout, TimeUnit.SECONDS);
+            JsonObject result = ticket.future.get(timeout, TimeUnit.SECONDS);
+            mainQueue.forget(ticket);
+            if (result != null) result.addProperty("_queueMicros",ticket.queueMicros);
+            return result;
         } catch (TimeoutException e) {
-            return error("工具 " + name + " 超时（客户端是否卡住 / 是否在单人存档中？）");
-        } catch (Exception e) {
-            return error("工具 " + name + " 失败：" + e);
+            return ticket.timeout();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ticket.timeout();
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException e) {
+            return ticket.result();
         }
     }
 
@@ -694,6 +348,10 @@ public final class ClientBuildHost {
                 return;
             }
             Session session = sessionFor(held);
+            if (session == null) {
+                safe.accept(error("没有可预览的已同步区域"));
+                return;
+            }
             JsonObject captureArgs = new JsonObject();
             captureArgs.addProperty("view", view == null || view.isBlank() ? "ortho" : view);
             captureArgs.addProperty("reason", "物品 UI 局部预览");
@@ -707,7 +365,7 @@ public final class ClientBuildHost {
             JsonObject resumeArgs = new JsonObject();
             resumeArgs.addProperty("regionId", session.regionId);
             CompletableFuture<JsonObject> resumeFuture = new CompletableFuture<>();
-            sendQuery("resume", resumeArgs, resumeFuture);
+            dispatch("resume", resumeArgs, resumeFuture);
             resumeFuture.whenComplete((result, throwable) -> {
                 if (throwable != null) {
                     safe.accept(error(throwable.getMessage()));
@@ -717,7 +375,8 @@ public final class ClientBuildHost {
                     safe.accept(result);
                     return;
                 }
-                if (session.world.size() == 0) {
+                Session loaded = sessions.get(held.taskId());
+                if (loaded == null || !loaded.regionId.equals(session.regionId) || loaded.world.size() == 0) {
                     safe.accept(error("当前区域暂无可预览方块；请先由外部 Agent 建模或提交"));
                     return;
                 }
@@ -752,9 +411,171 @@ public final class ClientBuildHost {
         return future;
     }
 
+    private void callWithDetail(String name, JsonObject args, CompletableFuture<JsonObject> future) {
+        if (!agents.bound() && (args.has("agentId") || name.equals("agent_register")
+                || name.equals("list_agents") || name.equals("list_claims"))) {
+            if (Minecraft.getInstance().player == null || Minecraft.getInstance().level == null) {
+                future.complete(error("请先进入玩家世界"));
+                return;
+            }
+            CompletableFuture<JsonObject> identity = new CompletableFuture<>();
+            identity.whenComplete((out, ex) -> {
+                if (out == null || out.has("error")) {
+                    future.complete(out == null ? error("无法同步世界身份 " + ex) : out);
+                    return;
+                }
+                try {
+                    boolean newSession = !agents.bound();
+                    agents.bind(Json.str(out,"worldId",""), Json.str(out,"playerId",""));
+                    if (newSession) for (String id : agents.taskIds()) {
+                        PacketDistributor.sendToServer(new ModPackets.C2SAction(id, "sync", "{}"));
+                    }
+                    callWithDetail(name, args, future);
+                } catch (RuntimeException failure) { future.complete(error("恢复代理身份失败 " + failure.getMessage())); }
+            });
+            sendQuery("session_info", new JsonObject(), identity);
+            return;
+        }
+        String task = targetTask(args);
+        ClientState state = task == null ? null : states.get(task);
+        String owner = Json.str(args, "agentId", "") + "|" + task + "|"
+                + (state == null ? "" : state.worldId + "|" + state.version + "|" + state.permissionVersion);
+        if ("get_report".equals(name)) {
+            future.complete(reports.page(owner, args));
+            return;
+        }
+        String detail = Json.str(args, "detail", Json.bool(args, "compact", false) ? "summary" : "full");
+        if (!Set.of("summary", "compact").contains(detail)) {
+            dispatch(name, args, future);
+            return;
+        }
+        CompletableFuture<JsonObject> original = new CompletableFuture<>();
+        original.whenComplete((payload, ex) -> {
+            try {
+                if (ex != null || payload == null) { future.complete(error("无有效回执 " + ex)); return; }
+                future.complete(reports.project(name, owner, payload));
+            } catch (RuntimeException e) { future.complete(error(e.toString())); }
+        });
+        dispatch(name, args, original);
+    }
+
     private void dispatch(String name, JsonObject args, CompletableFuture<JsonObject> future) {
+        String task = targetTask(args);
+        if (!"agent_register".equals(name) && unknownAgent(args, future)) return;
+        if (pendingBounds!=null && pendingBounds.taskId.equals(task)
+                && (MUTATING_TOOLS.contains(name) || Set.of("submit_build","resume","revert","clear_local").contains(name))) {
+            JsonObject busy = error("正在同步根区，请等 get_context 确认后再操作");
+            busy.addProperty("code","BUSY");
+            busy.addProperty("retryAfterMs",500);
+            future.complete(busy);
+            return;
+        }
+        Session current = task == null ? null : sessions.get(task);
+        if (current == null && task != null && states.containsKey(task) && !Set.of("get_capabilities",
+                "agent_register", "agent_heartbeat", "renew_claim", "list_claims", "list_agents").contains(name)) {
+            sessionFor(sessionHandle(task));
+            current = sessions.get(task);
+        }
+        if (task != null && editing.contains(task) && !Set.of("agent_heartbeat", "renew_claim",
+                "get_build_status", "list_claims", "list_agents").contains(name)) {
+            JsonObject busy = error("本任务正在编辑或恢复，请稍后重试");
+            busy.addProperty("code", "BUSY");
+            busy.addProperty("retryAfterMs", 100);
+            future.complete(busy);
+            return;
+        }
+        boolean reclaim = false;
+        if ("claim_bounds".equals(name) && current != null && hasUnsubmitted(current)) {
+            ClientState state = states.get(task);
+            ClientState.RegionItem area = state == null ? null : state.activeRegion();
+            if (area != null && !"root".equals(area.parentId)) {
+                String parent = area.parentId;
+                area = state.safeRegions().stream().filter(r -> r.id.equals(parent)).findFirst().orElse(null);
+            }
+            reclaim = area != null && "root".equals(area.parentId)
+                    && sameBounds(area.bounds, Json.GSON.fromJson(args.get("bounds"), int[].class));
+            if (reclaim) args.addProperty("preserveFocus", true);
+        }
+        if (current != null && current.draft.pending != null && Set.of("focus_region", "create_region",
+                "delete_region", "clear_local", "agent_leave", "request_bounds",
+                "release_claim", "revert", "resume").contains(name)) {
+            future.complete(error("存在未确认事务 " + current.draft.pending.header().commitId()));
+            return;
+        }
+        if (task != null && (MUTATING_TOOLS.contains(name) || "submit_build".equals(name) || "resume".equals(name))) {
+            if (current == null && states.containsKey(task)) current = sessionFor(sessionHandle(task));
+            ClientState state = states.get(task);
+            AgentRegistry.Slot agent = agents.byTask(task);
+            if (state == null || !state.dimension.equals(dimension()) || current == null || current.draft.frozen
+                    || !"resume".equals(name) && agent != null && !"ACTIVE".equals(agent.claimState)) {
+                future.complete(error("请先同步选区、维度和认领，冻结草稿可用 export_draft 导出"));
+                return;
+            }
+            editing.add(task);
+            Session original = current;
+            CompletableFuture<JsonObject> operation = new CompletableFuture<>();
+            long revision = original.world.revision();
+            operation.whenComplete((result, ex) -> {
+                try {
+                    if (ex != null || result == null) result = error("执行未完成 " + ex);
+                    if (MUTATING_TOOLS.contains(name)) {
+                        if (revision != original.world.revision()) persistDraft(original);
+                        result.addProperty("revision", original.world.revision());
+                    }
+                } catch (RuntimeException failure) {
+                    result = error("本地修改仍在内存，保存草稿失败 " + failure.getMessage());
+                } finally {
+                    editing.remove(task);
+                }
+                future.complete(result);
+            });
+            runTool(name, args, operation);
+            return;
+        }
+        if (current != null && hasUnsubmitted(current) && ("claim_bounds".equals(name) && !reclaim
+                || "release_claim".equals(name) || "update_region".equals(name) && args.has("bounds")
+                || "revert".equals(name) && Json.bool(args, "confirm", false))) {
+            future.complete(error("存在未提交改动，请先提交或导出后 clear_local"));
+            return;
+        }
+        runTool(name, args, future);
+    }
+
+    private void advanceRoute(Session session, long revision, baocup.builder.agent.Walkability search,
+                              CompletableFuture<JsonObject> future) {
+        try {
+            if (sessions.get(session.taskId) != session || session.draft.frozen || revision != session.world.revision()
+                    || !dimension().equals(session.dimension)) {
+                future.complete(error("通行检查期间草稿已变化"));
+            } else if (search.advance(System.nanoTime() + 2_000_000)) {
+                JsonObject result = search.report();
+                result.addProperty("source", "draft");
+                result.addProperty("revision", revision);
+                future.complete(result);
+            } else terrainJobs.addLast(() -> advanceRoute(session, revision, search, future));
+        } catch (RuntimeException ex) { future.complete(error(ex.toString())); }
+    }
+
+    private void runTool(String name, JsonObject args, CompletableFuture<JsonObject> future) {
         try {
             switch (name) {
+                case "get_capabilities" -> {
+                    var info = baocup.builder.agent.ToolCatalog.capabilities();
+                    String task = targetTask(args);
+                    ClientState state = task == null ? null : states.get(task);
+                    info.addProperty("maxConcurrentAgents", BuilderConfig.maxConcurrentAgents());
+                    info.addProperty("maxLocalVoxelsPerAgent", BuilderConfig.maxLocalVoxelsPerAgent());
+                    info.addProperty("agentMaxBlocksPerCall", BuilderConfig.agentMaxBlocksPerCall());
+                    info.addProperty("agentMaxCellsPerCall", BuilderConfig.agentMaxCellsPerCall());
+                    info.addProperty("agentMaxReadBlocks", BuilderConfig.agentMaxReadBlocks());
+                    info.addProperty("visionMaxImages", BuilderConfig.visionMaxImages());
+                    info.addProperty("claimLeaseSeconds",BuilderConfig.claimLeaseSeconds());
+                    info.addProperty("maxLoadedWorldBlocks", BuilderConfig.maxLoadedWorldBlocks());
+                    info.addProperty("serverConfirmed", state != null);
+                    info.addProperty("pendingCapacity", state == null ? BuilderConfig.maxPendingSubmitBlocks() : state.pendingCapacity);
+                    if (state != null) info.addProperty("archiveEnabled", state.archiveEnabled);
+                    future.complete(info);
+                }
                 case "agent_register" -> agentRegister(args, future);
                 case "agent_heartbeat" -> agentHeartbeat(args, future);
                 case "agent_leave" -> agentLeave(args, future);
@@ -762,6 +583,18 @@ public final class ClientBuildHost {
                 case "get_context" -> future.complete(context(args));
                 case "request_bounds" -> requestBounds(args, future);
                 case "submit_build" -> submitBuild(args, future);
+                case "resume" -> resume(args, future);
+                case "export_draft" -> future.complete(exportDraft(args));
+                case "resend_missing" -> resendMissing(args, future);
+                case "submit_admission" -> {
+                    if (!args.has("requestedBlocks") && !args.has("blocks")) {
+                        String task = targetTask(args);
+                        Session local = task == null ? null : sessions.get(task);
+                        if (local != null) args.addProperty("requestedBlocks", Draft.diff(
+                                local.draft.baseline, local.world.snapshot()).size());
+                    }
+                    sendQuery(name, args, future);
+                }
                 case "focus_region", "create_region", "delete_region" -> {
                     // 这三个动作都可能切换聚焦并卸载旧局部会话，未提交的建模不能静默丢掉
                     if (!focusSwitchBlocked(name, args, future)) {
@@ -790,9 +623,9 @@ public final class ClientBuildHost {
                     sendQuery("list_claims", args, future);
                 }
                 case "release_claim", "renew_claim",
-                        "read_world", "survey_terrain", "ground_columns", "load_world", "submit_admission",
-                        "review_build",
-                        "get_build_status", "resume", "reconcile", "list_versions", "revert",
+                        "read_world", "survey_terrain", "ground_columns", "load_world", "resolve_commit",
+                        "review_build", "set_project_plan",
+                        "get_build_status", "reconcile", "list_versions", "revert",
                         "list_regions", "update_region",
                         "list_forbidden_zones", "create_forbidden", "delete_forbidden"
                         -> sendQuery(name, args, future);
@@ -813,15 +646,65 @@ public final class ClientBuildHost {
                         submitTool(name, args, future);
                     }
                 }
+                case "check_access" -> {
+                    if ("world".equals(Json.str(args, "mode", "world"))) {
+                        sendQuery(name, args, future);
+                    } else {
+                        String task = targetTask(args);
+                        Session session = task == null ? null : sessions.get(task);
+                        if (session == null || session.draft.frozen || !dimension().equals(session.dimension)) {
+                            future.complete(error("没有可检查的草稿"));
+                            return;
+                        }
+                        var overlay = new HashMap<>(session.world.snapshot());
+                        for (var v : Draft.diff(session.draft.baseline, overlay)) {
+                            overlay.put(VoxelWorld.key(v.x(), v.y(), v.z()), v);
+                        }
+                        var search = new baocup.builder.agent.Walkability(Minecraft.getInstance().level,
+                                states.get(task).rootBounds(), overlay, args);
+                        advanceRoute(session, session.world.revision(), search, future);
+                    }
+                }
                 case "validate_build" -> {
-                    String validationTask = targetTask(args);
-                    String poolKey = validationTask == null ? "validation" : validationTask;
-                    Session validationSession = validationTask == null ? null : sessions.get(validationTask);
-                    poolFor(poolKey).execute(() -> {
-                        try {
-                            future.complete(validateBuild(validationSession, args));
-                        } catch (Exception e) {
-                            future.complete(error("几何校验异常：" + e));
+                    String task = targetTask(args);
+                    Session session = task == null ? null : sessions.get(task);
+                    if (session == null || session.draft.frozen || !dimension().equals(session.dimension)) {
+                        future.complete(error("当前区域没有可验证的草稿，或权限已变化"));
+                        return;
+                    }
+                    Map<Long, VoxelWorld.Voxel> touched = new LinkedHashMap<>(session.world.snapshot());
+                    var delta = Draft.diff(session.draft.baseline, touched);
+                    // 被 erase 移出稀疏表的已确认坐标也属于显式清除，仍须做权限校验。
+                    for (var voxel : delta) touched.put(VoxelWorld.key(voxel.x(), voxel.y(), voxel.z()), voxel);
+                    long revision = session.world.revision();
+                    var context = new DraftValidation(task,session.regionId,session.bounds,session.forbiddenZones,
+                            List.copyOf(session.intents),revision,session.draft.version,session.permissionVersion,delta.size());
+                    var scan = new StructureCheck.AnchorScan(touched, StructureCheck.live(Minecraft.getInstance().level));
+                    terrainJobs.addLast(new Runnable() {
+                        private boolean stale() {
+                            return sessions.get(task) != session || session.draft.frozen
+                                    || session.world.revision() != revision || session.draft.version != context.baseVersion();
+                        }
+                        @Override public void run() {
+                            try {
+                                if (stale() || !dimension().equals(session.dimension)) {
+                                    future.complete(error("采集支撑时草稿或维度发生变化，请重新检查"));
+                                } else if (!scan.advance(System.nanoTime() + 2_000_000L)) {
+                                    terrainJobs.addLast(this);
+                                } else {
+                                    var anchors = scan.result();
+                                    poolFor(task).execute(() -> {
+                                        try {
+                                            var result = context.evaluate(args, touched, anchors);
+                                            if (stale()) {
+                                                result.addProperty("valid", false);
+                                                result.addProperty("error", "校验期间草稿发生变化，请重新检查");
+                                            }
+                                            future.complete(result);
+                                        } catch (Exception e) { future.complete(error("几何校验异常 " + e)); }
+                                    });
+                                }
+                            } catch (Exception e) { future.complete(error("支撑采集异常 " + e)); }
                         }
                     });
                 }
@@ -834,13 +717,10 @@ public final class ClientBuildHost {
 
     /**
      * 切换聚焦会卸载旧的局部体素会话，未提交的建模会静默丢失。与 request_bounds 一致：
-     * 有未提交增量且本次动作确实会改变聚焦时先拒绝，除非显式 force=true 表示放弃这些改动。
+     * 有未提交增量且本次动作确实会改变聚焦时先拒绝，force=true 切换会先保存原草稿。
      * 返回 true 表示已拦下并回执，调用方不要再发查询。
      */
     private boolean focusSwitchBlocked(String name, JsonObject args, CompletableFuture<JsonObject> future) {
-        if (Json.bool(args, "force", false)) {
-            return false;
-        }
         String taskId = targetTask(args);
         if (taskId == null) {
             return false;
@@ -868,10 +748,16 @@ public final class ClientBuildHost {
         if (!switches) {
             return false;
         }
+        if (Json.bool(args, "force", false) && !name.equals("delete_region")) {
+            // 先确保快照可找回，切回原区域时仍可继续编辑；清空必须显式 clear_local。
+            persistDraft(session);
+            sessions.remove(taskId, session);
+            return false;
+        }
         future.complete(error("当前聚焦区还有未提交的建模改动（本地 " + session.world.size()
-                + " 格，上次提交 " + session.blocksAtLastSubmit + " 格）；切换聚焦会卸载本地会话并丢掉这些成果。"
-                + "正确顺序：submit_build 落盘 → get_build_status 等到 done → update_region 标记 DONE/100"
-                + " → 再 focus_region 切下一区。确实要放弃这些改动就传 force=true"));
+                + " 格，上次提交 " + session.draft.baseline.size() + " 格）；请先处置当前草稿。"
+                + "正确顺序：submit_build 并核对事务终态 → get_build_status 等到 done → update_region 标记 DONE/100"
+                + " → 再 focus_region 切下一区。确实要放弃请先 clear_local(force=true)"));
         return true;
     }
 
@@ -930,7 +816,7 @@ public final class ClientBuildHost {
     }
 
     /**
-     * 注册一个 Agent，拿到 agentId 与专属 taskId。数量不设上限。
+     * 注册一个 Agent，按配置限制新身份数量。
      * 留空 taskId 新建专属任务；传 taskId 则独占复用手杖已建立的任务（已被占用则拒绝）。
      */
     private void agentRegister(JsonObject args, CompletableFuture<JsonObject> future) {
@@ -941,14 +827,15 @@ public final class ClientBuildHost {
         }
         String attachTask = Json.str(args, "taskId", "");
         boolean attached = !attachTask.isBlank();
-        if (attached && agents.taskTaken(attachTask)) {
-            AgentRegistry.Slot owner = agents.byTask(attachTask);
-            future.complete(error("任务 " + shortId(attachTask) + " 已被 Agent "
-                    + (owner == null ? "?" : owner.agentId) + " 独占；"
-                    + "一个 Agent 必须独占一个任务，请留空 taskId 新建自己的任务"));
+        String rawName = Json.str(args, "name", "").trim();
+        String agentName = rawName.isBlank() ? "agent" : rawName;
+        boolean existed = agents.all().stream().anyMatch(a -> a.name.equals(agentName)
+                && a.attached == attached && (!attached || a.taskId.equals(attachTask)));
+        if (!existed && attached && agents.taskTaken(attachTask)) {
+            future.complete(error("该任务已被其它代理占用"));
             return;
         }
-        AgentRegistry.Slot slot = agents.register(Json.str(args, "name", ""), attachTask, attached);
+        AgentRegistry.Slot slot = agents.register(agentName, attachTask, attached);
         if (slot == null) {
             future.complete(error(agents.size() >= BuilderConfig.maxConcurrentAgents()
                     ? "并发 Agent 已达上限 " + BuilderConfig.maxConcurrentAgents()
@@ -957,40 +844,29 @@ public final class ClientBuildHost {
                     : "该任务刚被其它 Agent 抢占，请重试或留空 taskId 新建"));
             return;
         }
-        // 新建任务时继承玩家手杖选定的总根区（对 agent 只读）：sync 带上 rootBounds，
-        // 服务端据此建立根区。之后 claim_bounds 在总根区下认领互不重叠的一级子区施工。
+        JsonObject request = new JsonObject();
+        request.addProperty("agentId", slot.agentId);
+        request.addProperty("attached", slot.attached);
         HeldItem held = held();
-        boolean inheritedRoot = held != null && held.bounds() != null;
-        if (!attached) {
-            JsonObject syncData = new JsonObject();
-            if (inheritedRoot) {
-                syncData.add("rootBounds", Json.GSON.toJsonTree(held.bounds().toArray()));
-                syncData.addProperty("dimension", held.dimension());
+        if (!attached && held != null && held.bounds() != null) request.addProperty("sourceTaskId", held.taskId());
+        CompletableFuture<JsonObject> registration = new CompletableFuture<>();
+        registration.whenComplete((out, ex) -> {
+            if (out == null || out.has("error")) {
+                if (!existed && out != null && "PERMISSION_DENIED".equals(Json.str(out,"code",""))) {
+                    try { agents.leave(slot.agentId); }
+                    catch (RuntimeException failure) { future.complete(error("回退身份失败 " + failure.getMessage())); return; }
+                }
+                future.complete(out == null ? error("注册状态未知 " + ex) : out);
+                return;
             }
-            PacketDistributor.sendToServer(new ModPackets.C2SAction(slot.taskId, "sync", syncData.toString()));
-        }
-        JsonObject out = new JsonObject();
-        out.addProperty("agentId", slot.agentId);
-        out.addProperty("agentName", slot.name);
-        out.addProperty("taskId", slot.taskId);
-        out.addProperty("attached", attached);
-        out.addProperty("onlineAgents", agents.size());
-        out.addProperty("inheritedRoot", !attached && inheritedRoot);
-        if (!attached && inheritedRoot) {
-            out.add("rootBounds", Json.GSON.toJsonTree(held.bounds().toArray()));
-        }
-        String rootHint = attached
-                ? "已独占复用该任务；此后每个工具都带 agentId=\"" + slot.agentId + "\""
-                : inheritedRoot
-                ? "已新建专属任务并继承玩家总根区 " + describe(held.bounds().toArray())
-                + "（根区对 agent 只读）；下一步 claim_bounds 在总根区下认领一级子区（被占可 wait=true 排队），"
-                + "此后每个工具都带 agentId=\"" + slot.agentId + "\""
-                : "已新建专属任务，但玩家尚未选定总根区：请玩家手持「外部建造手杖」左键两点选定总根区，"
-                + "再重新 agent_register 继承（或直接在总根区确立后 claim_bounds）。此后每个工具都带 agentId=\""
-                + slot.agentId + "\"";
-        out.addProperty("hint", rootHint);
-        logLine(slot.taskId, "Agent 注册 " + slot.name + "（" + slot.agentId + "）");
-        future.complete(out);
+            out.addProperty("agentId", slot.agentId);
+            out.addProperty("agentName", slot.name);
+            out.addProperty("attached", slot.attached);
+            out.addProperty("onlineAgents", agents.size());
+            out.addProperty("next", "claim_bounds");
+            future.complete(out);
+        });
+        sendQuery("register_agent", request, registration);
     }
 
     /** 心跳：刷新本地活跃时间，并顺带续租认领（有认领时）。 */
@@ -1022,15 +898,28 @@ public final class ClientBuildHost {
             return;
         }
         if (hasUnsubmitted(sessions.get(slot.taskId)) && !Json.bool(args, "force", false)) {
-            future.complete(error("该 Agent 还有未提交的建模改动；先 submit_build 落盘，"
+            future.complete(error("该 Agent 还有未提交的建模改动；先 submit_build 并核对事务终态，"
                     + "或传 force=true 明确放弃后再注销"));
             return;
         }
         CompletableFuture<JsonObject> relay = new CompletableFuture<>();
         relay.whenComplete((result, err) -> {
-            agents.leave(agentId);
-            sessions.remove(slot.taskId);
-            resumeTotals.remove(slot.taskId);
+            if (result == null || result.has("error")) {
+                future.complete(result == null ? error("释放未确认") : result);
+                return;
+            }
+            try {
+                Session current = sessions.get(slot.taskId);
+                if (current != null && Json.bool(args, "force", false)) {
+                    // 删除失败时仍保留会话与身份，允许导出或再次处理。
+                    java.nio.file.Files.deleteIfExists(dataPath(current, "drafts", ".json.gz"));
+                }
+                agents.leave(agentId);
+                sessions.remove(slot.taskId);
+            } catch (RuntimeException | java.io.IOException failure) {
+                future.complete(error("服务端已释放，本地注销失败 " + failure.getMessage()));
+                return;
+            }
             JsonObject out = new JsonObject();
             out.addProperty("left", true);
             out.addProperty("agentId", agentId);
@@ -1043,11 +932,8 @@ public final class ClientBuildHost {
                     + "接手的 Agent 用 resume 载入继续建");
             future.complete(out);
         });
-        if (slot.claimId.isBlank()) {
-            relay.complete(new JsonObject());
-        } else {
-            sendQuery("release_claim", args, relay);
-        }
+        args.addProperty("leaving", true);
+        sendQuery("release_claim", args, relay);
     }
 
     private JsonObject listAgents() {
@@ -1069,8 +955,8 @@ public final class ClientBuildHost {
         }
         out.add("agents", array);
         out.addProperty("total", agents.size());
-        out.addProperty("note", "Agent 数量不设上限；每个 Agent 独占一个 taskId，"
-                + "因此各有独立的局部世界、聚焦区与提交队列，可同时建造");
+        out.addProperty("maxConcurrentAgents", BuilderConfig.maxConcurrentAgents());
+        out.addProperty("note", "每个代理使用独立任务与本地草稿，提交需要有效认领");
         return out;
     }
 
@@ -1082,6 +968,7 @@ public final class ClientBuildHost {
             out.addProperty("agentId", slot.agentId);
             out.addProperty("agentName", slot.name);
             out.addProperty("claimId", slot.claimId);
+            out.addProperty("claimState", slot.claimState);
         }
         out.addProperty("onlineAgents", agents.size());
         if (taskId == null) {
@@ -1090,13 +977,20 @@ public final class ClientBuildHost {
                     + "单人旧链路：让玩家手持「外部建造手杖」后再调用");
             return out;
         }
-        out.addProperty("held", true);
+        out.addProperty("held", held() != null && taskId.equals(held().taskId()));
         out.addProperty("taskId", taskId);
         ClientState state = states.get(taskId);
         HeldItem held = held();
         Bounds bounds = state != null ? state.activeBounds()
                 : (held != null && taskId.equals(held.taskId()) ? held.bounds() : null);
         if (state != null) {
+            out.addProperty("worldId", state.worldId);
+            out.addProperty("projectId", state.projectId);
+            out.addProperty("permissionVersion", state.permissionVersion);
+            out.addProperty("version", state.version);
+            out.addProperty("dimension", state.dimension);
+            out.addProperty("archiveEnabled", state.archiveEnabled);
+            out.addProperty("pendingCapacity", state.pendingCapacity);
             out.addProperty("activeRegionId", state.activeRegionId);
             out.addProperty("regionCount", state.safeRegions().size());
             out.addProperty("forbiddenZoneCount", state.safeForbiddenZones().size());
@@ -1119,7 +1013,7 @@ public final class ClientBuildHost {
             int lowest = Integer.MAX_VALUE;
             for (int x : xs) {
                 for (int z : zs) {
-                    int y = sampleGroundY(x, z);
+                    int y = state != null && !state.dimension.equals(dimension()) ? Integer.MIN_VALUE : sampleGroundY(x, z);
                     if (y == Integer.MIN_VALUE) {
                         samples.add(com.google.gson.JsonNull.INSTANCE);
                     } else {
@@ -1143,9 +1037,15 @@ public final class ClientBuildHost {
         Session session = sessions.get(taskId);
         out.addProperty("localBlocks", session == null ? 0 : session.world.size());
         out.addProperty("localCaptures", session == null ? 0 : session.captures.size());
-        out.addProperty("submitCount", session == null ? 0 : session.submitCount);
+        out.addProperty("submitCount", session == null ? 0 : session.draft.confirmed);
         out.addProperty("pendingDelta", session == null ? 0
-                : Math.max(0, session.world.size() - session.blocksAtLastSubmit));
+                : Draft.diff(session.draft.baseline, session.world.snapshot()).size());
+        if (session != null) {
+            out.addProperty("revision", session.world.revision());
+            out.addProperty("frozen", session.draft.frozen);
+            if (!session.intentProblem.isBlank()) out.addProperty("intentProblem",session.intentProblem);
+            if (session.draft.pending != null) out.addProperty("commitId", session.draft.pending.header().commitId());
+        }
         out.addProperty("pendingChanges", hasUnsubmitted(session));
         out.addProperty("note", "几何编译与渲染都在本地且只针对当前区域；submit_build 只提交相对上次的变化，"
                 + "本地删除会以 minecraft:air 传播，提交后可在当前区域继续加建");
@@ -1154,7 +1054,7 @@ public final class ClientBuildHost {
 
     /** 向服务端发一次查询，等待 S2CQueryResult 回包；超时由 callTool 统一处理。 */
     private void sendQuery(String query, JsonObject args, CompletableFuture<JsonObject> future) {
-        String taskId = targetTask(args);
+        String taskId = query.equals("session_info") ? "session" : targetTask(args);
         if (taskId == null) {
             String agentId = Json.str(args, "agentId", "");
             future.complete(error(agentId.isBlank()
@@ -1168,173 +1068,194 @@ public final class ClientBuildHost {
             args.addProperty("agentName", slot.name);
         }
         String requestId = "q" + querySeq.incrementAndGet();
+        String body = Json.GSON.toJson(args);
+        if (body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 30_000) {
+            future.complete(error("单次查询超过传输上限，请缩小参数或分页"));
+            return;
+        }
         pendingQueries.put(requestId, future);
+        queryTasks.put(requestId,taskId);
+        future.orTimeout(Math.max(60, BuilderConfig.mcpToolTimeoutSeconds()), TimeUnit.SECONDS);
         future.whenComplete((result, error) -> {
             pendingQueries.remove(requestId);
+            queryTasks.remove(requestId);
             partialQueryResults.remove(requestId);
+            expectedSeq.remove(requestId);
             // 跟踪认领状态：排队时客户端就拦下提交，避免服务端静默拒收而回执却报 submitted
-            if (result == null || slot == null) {
-                return;
-            }
-            if (("claim_bounds".equals(query) || "renew_claim".equals(query)) && result.has("state")) {
-                slot.claimState = Json.str(result, "state", "");
-                if (result.has("claimId")) {
-                    slot.claimId = Json.str(result, "claimId", slot.claimId);
-                }
-                agents.persist();
-            } else if ("release_claim".equals(query) && Json.bool(result, "released", false)) {
-                slot.claimId = "";
-                slot.claimState = "";
-                agents.persist();
+            if (slot != null && "renew_claim".equals(query) && (result == null || result.has("error"))) {
+                slot.claimState = "UNKNOWN";
             }
         });
         PacketDistributor.sendToServer(new ModPackets.C2SQuery(
-                taskId, requestId, query, Json.GSON.toJson(args)));
+                taskId, requestId, query, body));
     }
 
-    /** 服务端查询结果回调（网络线程）：只碰线程安全容器，载入世界投递回主线程。 */
+    /** 分块结果按 requestId 和序号校验，缺块、乱码、任务不符均不能作为成功回执。 */
     public void onQueryResult(ModPackets.S2CQueryResult payload) {
-        if (payload == null) {
-            return;
-        }
-        // 分块重组：非 last 块先缓存，last 块到达后拼接完整 JSON 再解析（单包结果 last=true 直接还原）。
-        String requestId = payload.requestId();
-        String chunk = payload.json() == null ? "" : payload.json();
-        String full;
-        if (payload.last()) {
-            StringBuilder sb = partialQueryResults.remove(requestId);
-            full = sb == null ? chunk : sb.append(chunk).toString();
-        } else {
-            partialQueryResults.computeIfAbsent(requestId, k -> new StringBuilder()).append(chunk);
-            return;
-        }
-        JsonObject json;
+        if (payload == null) return;
+        mainQueue.add(() -> receiveResult(payload));
+    }
+
+    private void receiveResult(ModPackets.S2CQueryResult payload) {
+        String id = payload.requestId();
+        CompletableFuture<JsonObject> future = pendingQueries.get(id);
+        if (future == null && id.startsWith("q")) return;
         try {
-            json = Json.GSON.fromJson(full, JsonObject.class);
-        } catch (Exception e) {
-            json = new JsonObject();
-        }
-        if (json == null) {
-            json = new JsonObject();
-        }
-        if ("resume".equals(Json.str(json, "query", ""))) {
-            JsonObject result = json;
-            mainQueue.add(() -> handleResume(result));
-            return;
-        }
-        if ("commit_rejected".equals(Json.str(json, "query", ""))) {
-            JsonObject result = json;
-            mainQueue.add(() -> handleCommitRejected(result));
-            return;
-        }
-        CompletableFuture<JsonObject> future = pendingQueries.remove(payload.requestId());
-        if (future != null) {
-            future.complete(json);
-        }
-    }
-
-    /**
-     * 服务端拒收了某批提交（背压最后一道闸 / 校验失败）。客户端把「已提交」基线作废，
-     * 下一次 submit_build 会全量重发（幂等），确保「客户端以为提交了、服务端其实丢了」不会发生。
-     */
-    private void handleCommitRejected(JsonObject json) {
-        String taskId = Json.str(json, "taskId", "");
-        Session session = sessions.get(taskId);
-        if (session != null) {
-            session.lastSubmitted.clear();
-            session.blocksAtLastSubmit = -1;
-        }
-        String reason = Json.str(json, "reason", "");
-        if ("partition_required".equals(reason)) {
-            String hint = Json.str(json, "hint", "");
-            logLine(taskId, "服务端拒收提交（多 Agent 必须先划子区）："
-                    + (hint.isBlank() ? "请先 claim_bounds/create_region 划子区并聚焦再提交" : hint));
-            return;
-        }
-        logLine(taskId, "服务端拒收提交：" + reason
-                + "（待写 " + Json.integer(json, "pendingBlocks", 0)
-                + "/上限 " + Json.integer(json, "capacity", 0)
-                + "）；下次 submit_build 将全量重发（幂等），请 "
-                + Json.integer(json, "retryAfterMs", 1000) + "ms 后重试");
-    }
-
-    /** 把归档版本灌回本地 VoxelWorld，并标记为「已提交」避免重复发送。 */
-    private void handleResume(JsonObject json) {
-        CompletableFuture<JsonObject> future =
-                pendingQueries.remove(Json.str(json, "requestId", ""));
-        if (future == null) {
-            return;
-        }
-        String taskId = Json.str(json, "taskId", "");
-        if (json.has("error")) {
-            resumeTotals.remove(taskId);
-            future.complete(error(Json.str(json, "error", "恢复失败")));
-            return;
-        }
-        // Agent 任务没有手杖，只要是在线 Agent 的专属任务就允许恢复
-        boolean agentTask = agents.byTask(taskId) != null;
-        HeldItem held = held();
-        if (taskId.isBlank() || (!agentTask && (held == null || !taskId.equals(held.taskId())))) {
-            resumeTotals.remove(taskId);
-            future.complete(error("任务与当前手杖 / 在线 Agent 不一致，无法恢复"));
-            return;
-        }
-        Session session = sessionFor(sessionHandle(taskId));
-        String responseRegion = Json.str(json, "regionId", session == null ? "" : session.regionId);
-        if (session == null || !session.regionId.equals(responseRegion)) {
-            resumeTotals.remove(taskId);
-            future.complete(error("聚焦区域已变化，请重新执行 resume_build"));
-            return;
-        }
-        JsonArray blocks = json.getAsJsonArray("blocks");
-        int loaded = 0;
-        if (blocks != null) {
-            for (JsonElement element : blocks) {
-                try {
-                    JsonArray one = element.getAsJsonArray();
-                    String full = one.get(3).getAsString();
-                    int bracket = full.indexOf('[');
-                    String block = bracket > 0 ? full.substring(0, bracket) : full;
-                    String state = bracket > 0 && full.endsWith("]")
-                            ? full.substring(bracket + 1, full.length() - 1) : "";
-                    session.world.write(new VoxelWorld.WriteResult(),
-                            one.get(0).getAsInt(), one.get(1).getAsInt(), one.get(2).getAsInt(),
-                            block, state, false);
-                    loaded++;
-                } catch (Exception ignored) {
-                    // 跳过坏条目
+            if (payload.seq() != expectedSeq.getOrDefault(id, 0)) throw new IllegalStateException("查询回包缺片");
+            if (!payload.last()) {
+                partialQueryResults.computeIfAbsent(id, k -> new StringBuilder()).append(payload.json());
+                expectedSeq.put(id, payload.seq() + 1);
+                return;
+            }
+            StringBuilder prefix = partialQueryResults.remove(id);
+            expectedSeq.remove(id);
+            String full = prefix == null ? payload.json() : prefix.append(payload.json()).toString();
+            JsonObject json = Json.GSON.fromJson(full, JsonObject.class);
+            if (json == null) throw new IllegalArgumentException("空回包");
+            String query = Json.str(json, "query", "");
+            if (query.equals("commit_receipt")) {
+                if (!id.equals(Json.str(json, "commitId", ""))) throw new IllegalArgumentException("回执事务标识错位");
+                acknowledge(json);
+                return;
+            }
+            if (future == null) return;
+            if (!id.equals(Json.str(json, "requestId", ""))
+                    || !Json.str(json, "taskId", "").equals(queryTasks.get(id))) {
+                throw new IllegalArgumentException("请求或任务标识错位");
+            }
+            if (query.equals("get_build_status") || query.equals("resolve_commit")) acknowledge(json);
+            AgentRegistry.Slot slot = agents.byTask(queryTasks.get(id));
+            if (slot != null && !json.has("error") && (query.equals("release_claim")
+                    || (query.equals("claim_bounds") || query.equals("renew_claim")) && json.has("state"))) {
+                String claim = query.equals("release_claim") ? "" : Json.str(json, "claimId", "");
+                String state = query.equals("release_claim") ? "" : Json.str(json, "state", "UNKNOWN");
+                if (!claim.equals(slot.claimId) || !state.equals(slot.claimState)) {
+                    slot.claimId = claim;
+                    slot.claimState = state;
+                    try { agents.persist(); }
+                    catch (RuntimeException failure) {
+                        slot.claimState = "UNKNOWN";
+                        json.addProperty("error", "服务端操作已完成，本地租约记录未保存，请复核 " + failure.getMessage());
+                        json.addProperty("code", "IO_ERROR");
+                    }
                 }
             }
+            future.complete(json);
+        } catch (RuntimeException ex) {
+            partialQueryResults.remove(id);
+            expectedSeq.remove(id);
+            if (future != null) future.complete(error("无效响应 " + ex.getMessage()));
         }
-        int previous = Json.integer(json, "offset", 0) == 0 ? 0 : resumeTotals.getOrDefault(taskId, 0);
-        int totalLoaded = previous + loaded;
-        resumeTotals.put(taskId, totalLoaded);
-        if (Json.bool(json, "hasMore", false)) {
-            JsonObject next = new JsonObject();
-            next.addProperty("regionId", session.regionId);
-            next.addProperty("offset", Json.integer(json, "nextOffset", 0));
-            next.addProperty("limit", 4096);
-            sendQuery("resume", next, future);
+    }
+
+    private void acknowledge(JsonObject result) {
+        String task = Json.str(result, "taskId", "");
+        Session session = sessions.get(task);
+        if (session == null || !session.draft.acknowledge(result)) return;
+        ClientState state = states.get(task);
+        if (state != null && Json.bool(result, "done", false)) {
+            state.version = Math.max(state.version, session.draft.version);
+        }
+        if (!editing.contains(task)) {
+            try { persistDraft(session); }
+            catch (RuntimeException ex) {
+                session.draft.frozen = true;
+                logLine(task, "确认后草稿同步失败，已冻结 " + ex.getMessage());
+            }
+        }
+        logLine(task, "提交 " + Json.str(result, "commitId", "") + " " + Json.str(result, "phase", ""));
+    }
+
+    private void resume(JsonObject args, CompletableFuture<JsonObject> future) {
+        String task = targetTask(args);
+        Session original = sessionFor(sessionHandle(task));
+        ClientState state = task == null ? null : states.get(task);
+        if (original == null || state == null || hasUnsubmitted(original) || original.draft.frozen) {
+            future.complete(error("恢复需要当前区域的干净会话，请先导出或处置未确认的改动"));
             return;
         }
-        Map<Long, VoxelWorld.Voxel> snapshot = new LinkedHashMap<>();
-        for (VoxelWorld.Voxel voxel : session.world.all()) {
-            snapshot.put(VoxelWorld.key(voxel.x(), voxel.y(), voxel.z()), voxel);
+        if (args.has("cursor") || Json.integer(args, "offset", 0) != 0
+                || !Json.str(args, "regionId", original.regionId).equals(original.regionId)) {
+            future.complete(error("请先聚焦目标区域。resume 从首页自动验证并装入全部页"));
+            return;
         }
-        session.lastSubmitted.clear();
-        session.lastSubmitted.putAll(snapshot);
-        session.blocksAtLastSubmit = snapshot.size();
-        session.submittedRevision = session.revision;
-        session.submitCount++;
-        resumeTotals.remove(taskId);
-        JsonObject out = new JsonObject();
-        out.addProperty("resumed", totalLoaded);
-        out.addProperty("regionId", session.regionId);
-        out.addProperty("version", Json.integer(json, "version", 0));
-        out.addProperty("note", "已分页恢复当前区域的局部 VoxelWorld，可继续加建；这批方块不会重复提交");
-        future.complete(out);
-        logLine(taskId, "从归档 v" + Json.integer(json, "version", 0)
-                + " 恢复区域 " + session.regionId + "，共 " + totalLoaded + " 格");
+        Session temporary = new Session(task, original.regionId, original.bounds, state);
+        temporary.intents.addAll(original.intents);
+        temporary.intentProblem = original.intentProblem;
+        JsonObject request = args.deepCopy();
+        request.addProperty("regionId", original.regionId);
+        request.addProperty("version", Json.integer(args, "version", state.version));
+        request.addProperty("mode", Json.str(args, "mode", "archive"));
+        resumePage(original, temporary, request, future, -1, "", original.world.revision(), state.version);
+    }
+
+    private void resumePage(Session original, Session temporary, JsonObject request, CompletableFuture<JsonObject> future,
+                            int expectedTotal, String expectedSource, long revision, int head) {
+        String task = original.taskId;
+        CompletableFuture<JsonObject> page = new CompletableFuture<>();
+        page.whenComplete((json, err) -> {
+            try {
+                if (err != null || json == null) throw new IllegalStateException("恢复请求中断");
+                if (json.has("error")) { future.complete(json); return; }
+                ClientState current = states.get(task);
+                int total = Json.integer(json, "total", -1);
+                String source = Json.str(json, "source", "");
+                if (!task.equals(targetTask(request)) || sessions.get(task) != original || current == null
+                        || current.version != head || original.world.revision() != revision || hasUnsubmitted(original)
+                        || original.draft.frozen || !task.equals(Json.str(json, "taskId", ""))
+                        || !original.regionId.equals(Json.str(json, "regionId", ""))
+                        || !current.worldId.equals(Json.str(json, "worldId", ""))
+                        || !current.permissionVersion.equals(Json.str(json, "permissionVersion", ""))
+                        || !sameBounds(original.bounds.toArray(), Json.GSON.fromJson(json.get("bounds"), int[].class))
+                        || head != Json.integer(json, "headVersion", -1)
+                        || Json.integer(request, "version", -1) != Json.integer(json, "version", -2)
+                        || !Json.str(request, "mode", "").equals(Json.str(json, "mode", ""))
+                        || source.isBlank() || total < 0 || total > BuilderConfig.maxLocalVoxelsPerAgent()
+                        || expectedTotal >= 0 && (expectedTotal != total || !expectedSource.equals(source))
+                        || temporary.world.size() != Json.integer(json, "offset", -1)) {
+                    throw new IllegalStateException("恢复期间身份、范围、版本、来源或数量不一致");
+                }
+                if (Json.bool(json, "truncated", true) || Json.integer(json, "unloadedColumns", -1) != 0) {
+                    json.remove("blocks");
+                    json.addProperty("error", "恢复覆盖不完整，原草稿未改变");
+                    future.complete(json);
+                    return;
+                }
+                var write = new VoxelWorld.WriteResult();
+                JsonArray blocks = json.getAsJsonArray("blocks");
+                for (JsonElement element : blocks) {
+                    JsonArray row = element.getAsJsonArray();
+                    Placement p = new CommitProtocol.Entry(row.get(0).getAsInt(), row.get(1).getAsInt(),
+                            row.get(2).getAsInt(), row.get(3).getAsString()).placement();
+                    temporary.world.write(write, p.x, p.y, p.z, p.block, p.state, false);
+                }
+                if (!write.rejections.isEmpty() || write.placed != blocks.size()
+                        || temporary.world.size() != Json.integer(json, "nextOffset", -1)) {
+                    throw new IllegalStateException("存在拒收或重复坐标");
+                }
+                if (Json.bool(json, "hasMore", false)) {
+                    if (blocks.isEmpty() || !json.has("nextCursor")) throw new IllegalStateException("分页无进展");
+                    JsonObject next = request.deepCopy();
+                    next.addProperty("offset", temporary.world.size());
+                    next.add("cursor", json.get("nextCursor"));
+                    resumePage(original, temporary, next, future, total, source, revision, head);
+                    return;
+                }
+                if (temporary.world.size() != total) throw new IllegalStateException("末页不完整");
+                int version = Json.integer(json, "version", -1);
+                temporary.draft.baseline(temporary.world.snapshot(), temporary.world.revision(), version);
+                temporary.draft.frozen = version != head;
+                if (!sessions.replace(task, original, temporary)) throw new IllegalStateException("原会话已变化");
+                json.remove("blocks");
+                json.addProperty("resumed", total);
+                json.addProperty("readOnly", temporary.draft.frozen);
+                future.complete(json);
+            } catch (RuntimeException ex) {
+                future.complete(error("停止恢复，原草稿未改变 " + ex.getMessage()));
+            }
+        });
+        if (!task.equals(targetTask(request))) page.complete(error("恢复身份已改变"));
+        else sendQuery("resume", request, page);
     }
 
     /**
@@ -1363,15 +1284,15 @@ public final class ClientBuildHost {
             return null;
         }
         String regionId = state == null ? "root" : state.activeRegionId;
-        int signature = state == null ? 1 : forbiddenSignature(state);
         Session current = sessions.get(held.taskId());
-        if (current != null && (!current.regionId.equals(regionId) || current.forbiddenSignature != signature)) {
-            sessions.remove(held.taskId());
-            current = null;
-        }
+        if (current != null && (current.draft.frozen || state != null && !current.matches(state)
+                || !current.dimension.equals(dimension()))) return null;
         if (current == null) {
             current = new Session(held.taskId(), regionId, bounds, state);
-            current.intents.addAll(loadIntents(held.taskId()));
+            if (state != null) {
+                restoreDraft(current, state);
+                current.intents.addAll(loadIntents(current));
+            }
             sessions.put(held.taskId(), current);
             logLine(held.taskId(), "建立局部会话 " + regionId + "，范围 " + bounds.display()
                     + (current.intents.isEmpty() ? "" : "，恢复意图 " + current.intents.size() + " 条"));
@@ -1379,324 +1300,99 @@ public final class ClientBuildHost {
         return current;
     }
 
-    /** 意图日志落盘位置：config/agentcraft/intents/<taskId>.json。 */
-    private static java.nio.file.Path intentsPath(String taskId) {
-        return Minecraft.getInstance().gameDirectory.toPath()
-                .resolve("config").resolve("agentcraft").resolve("intents").resolve(taskId + ".json");
+    private record Backup(String world, String task, String project, String region, String dimension, String permission, int[] bounds,
+                          int version, long revision, Map<Long, VoxelWorld.Voxel> baseline,
+                          Map<Long, VoxelWorld.Voxel> current, Draft.Pending pending) {}
+
+    private static Path dataPath(Session session, String kind, String suffix) {
+        return Minecraft.getInstance().gameDirectory.toPath().resolve("config/agentcraft").resolve(kind)
+                .resolve(AtomicFiles.id(session.worldId)).resolve(AtomicFiles.id(session.projectId))
+                .resolve(AtomicFiles.id(session.taskId)).resolve(AtomicFiles.id(session.regionId) + suffix);
     }
 
-    private static List<baocup.builder.agent.component.Components.Intent> loadIntents(String taskId) {
-        try {
-            java.nio.file.Path path = intentsPath(taskId);
-            if (!java.nio.file.Files.isRegularFile(path)) {
-                return List.of();
+    private static void persistDraft(Session session) {
+        if (session.worldId.isBlank()) return;
+        Path file = dataPath(session, "drafts", ".json.gz");
+        synchronized (session.draft) {
+            if (!session.draft.dirty(session.world)) {
+                try { java.nio.file.Files.deleteIfExists(file); }
+                catch (java.io.IOException ex) { throw new java.io.UncheckedIOException(ex); }
+                return;
             }
-            return baocup.builder.agent.component.Components.loadIntents(
-                    java.nio.file.Files.readString(path));
-        } catch (Exception e) {
+            AtomicFiles.gzip(file, new Backup(session.worldId, session.taskId, session.projectId,
+                    session.regionId, session.dimension, session.permissionVersion, session.bounds.toArray(), session.draft.version,
+                    session.world.revision(), session.draft.baseline, session.world.snapshot(), session.draft.pending));
+        }
+    }
+
+    private static void restoreDraft(Session session, ClientState state) {
+        Path file = dataPath(session, "drafts", ".json.gz");
+        if (java.nio.file.Files.notExists(file)) return;
+        Backup saved = AtomicFiles.read(file, Backup.class);
+        if (!state.worldId.equals(saved.world()) || !state.projectId.equals(saved.project())
+                || !state.taskId.equals(saved.task()) || !session.regionId.equals(saved.region())) {
+            throw new IllegalStateException("草稿身份不一致，已保留原文件");
+        }
+        session.world.restore(saved.current(), saved.revision());
+        Draft draft = session.draft;
+        draft.baseline(saved.baseline(), -1, saved.version());
+        draft.pending = saved.pending();
+        boolean acknowledged = state.commit != null && draft.acknowledge(state.commit);
+        draft.frozen |= !state.dimension.equals(saved.dimension()) || state.version != draft.version && draft.pending == null
+                || !state.permissionVersion.equals(saved.permission()) || !sameBounds(saved.bounds(), session.bounds.toArray());
+        // 断线期间已完成的事务只消费一次。否则再换区升版后，旧备份会被误恢复成在途。
+        if (acknowledged && !draft.frozen) persistDraft(session);
+    }
+
+    private JsonObject exportDraft(JsonObject args) {
+        String task = targetTask(args);
+        Session session = task == null ? null : sessions.get(task);
+        if (session == null) return error("没有本地草稿");
+        var changes = Draft.diff(session.draft.baseline, session.world.snapshot());
+        JsonObject out = new JsonObject();
+        out.addProperty("taskId", task);
+        out.addProperty("worldId", session.worldId);
+        out.addProperty("dimension", session.dimension);
+        out.addProperty("projectId", session.projectId);
+        out.addProperty("regionId", session.regionId);
+        out.addProperty("revision", session.world.revision());
+        out.addProperty("baseVersion", session.draft.version);
+        out.addProperty("frozen", session.draft.frozen);
+        if (session.draft.pending != null) out.addProperty("commitId", session.draft.pending.header().commitId());
+        int start = Math.max(0, Math.min(changes.size(), Json.integer(args, "offset", 0)));
+        int end = Math.min(changes.size(), start + Math.max(1, Math.min(8192, Json.integer(args, "limit", 4096))));
+        out.add("blocks", Json.GSON.toJsonTree(changes.subList(start, end)));
+        out.addProperty("total", changes.size());
+        out.addProperty("hasMore", end < changes.size());
+        out.addProperty("nextOffset", end);
+        return out;
+    }
+
+    private static Components.Scope intentScope(Session session) {
+        return new Components.Scope(session.worldId,session.dimension,session.projectId,session.taskId,session.regionId,
+                session.permissionVersion,java.util.Arrays.stream(session.bounds.toArray()).boxed().toList());
+    }
+
+    private static Path intentFile(Session session) {
+        String hash = baocup.builder.agent.CommitProtocol.fingerprint(Json.GSON.toJson(intentScope(session)));
+        return dataPath(session,"intents","-"+hash+".json");
+    }
+
+    private static List<Components.Intent> loadIntents(Session session) {
+        var file = intentFile(session);
+        if (java.nio.file.Files.notExists(file)) return List.of();
+        try {
+            return Components.decode(java.nio.file.Files.readString(file), intentScope(session),session.draft.version);
+        } catch (Exception ex) {
+            session.intentProblem = "无法校验构件日志，保留原文件 " + file.getFileName();
+            BuilderMod.LOGGER.warn(session.intentProblem,ex);
             return List.of();
         }
     }
 
     private static void persistIntents(Session session) {
-        try {
-            java.nio.file.Path path = intentsPath(session.taskId);
-            java.nio.file.Files.createDirectories(path.getParent());
-            java.nio.file.Files.writeString(path,
-                    baocup.builder.agent.component.Components.intentsJson(session.intents).toString());
-        } catch (Exception e) {
-            BuilderMod.LOGGER.warn("[建造] 意图日志落盘失败：{}", e.toString());
-        }
-    }
-
-    private JsonObject validateBuild(Session session, JsonObject args) {
-        if (session == null) {
-            return error("当前区域还没有局部建模；请先 draw_shape / place_blocks 或 resume_build");
-        }
-        JsonObject out = new JsonObject();
-        out.addProperty("taskId", session.taskId);
-        out.addProperty("regionId", session.regionId);
-        JsonArray errors = new JsonArray();
-        JsonArray warnings = new JsonArray();
-        List<VoxelWorld.Voxel> voxels = session.world.all();
-        Map<Long, VoxelWorld.Voxel> byKey = new HashMap<>();
-        Bounds actual = Bounds.fromArray(session.world.occupiedBounds());
-        int outside = 0;
-        int forbidden = 0;
-        JsonArray violationSamples = new JsonArray();
-        JsonObject facings = new JsonObject();
-        JsonObject axes = new JsonObject();
-        for (VoxelWorld.Voxel voxel : voxels) {
-            byKey.put(VoxelWorld.key(voxel.x(), voxel.y(), voxel.z()), voxel);
-            boolean invalid = !session.bounds.contains(voxel.x(), voxel.y(), voxel.z());
-            if (!invalid) {
-                for (Bounds zone : session.forbiddenZones) {
-                    if (zone.contains(voxel.x(), voxel.y(), voxel.z())) {
-                        forbidden++;
-                        invalid = true;
-                        break;
-                    }
-                }
-            } else {
-                outside++;
-            }
-            if (invalid && violationSamples.size() < 32) {
-                violationSamples.add(Json.GSON.toJsonTree(new int[]{voxel.x(), voxel.y(), voxel.z()}));
-            }
-            collectDirectionalProperty(facings, voxel, "facing");
-            collectDirectionalProperty(axes, voxel, "axis");
-        }
-        if (voxels.isEmpty()) {
-            errors.add("当前区域没有可提交方块");
-        }
-        if (outside > 0) {
-            errors.add("有 " + outside + " 格超出当前区域");
-        }
-        if (forbidden > 0) {
-            errors.add("有 " + forbidden + " 格落入禁建区");
-        }
-        Bounds expected = null;
-        if (args != null && args.has("expectedBounds")) {
-            try {
-                expected = Bounds.fromArray(Json.GSON.fromJson(args.get("expectedBounds"), int[].class));
-            } catch (Exception e) {
-                errors.add("expectedBounds 无效：" + e.getMessage());
-            }
-            if (expected != null && (actual == null || !java.util.Arrays.equals(expected.toArray(), actual.toArray()))) {
-                errors.add("实际包围盒与预期不一致；通常是原点、平移、+1 或镜像方向错误");
-            }
-        }
-        String symmetry = args == null ? "NONE" : Json.str(args, "symmetry", "NONE").toUpperCase(java.util.Locale.ROOT);
-        Bounds symmetryReference = expected != null ? expected : actual;
-        if (symmetryReference != null && ("X".equals(symmetry) || "BOTH".equals(symmetry))) {
-            symmetryErrors(byKey, symmetryReference, true, errors);
-        }
-        if (symmetryReference != null && ("Z".equals(symmetry) || "BOTH".equals(symmetry))) {
-            symmetryErrors(byKey, symmetryReference, false, errors);
-        }
-
-        Set<Long> remaining = new HashSet<>(byKey.keySet());
-        int components = 0;
-        int largestComponent = 0;
-        int isolated = 0;
-        int[][] neighbors = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
-        while (!remaining.isEmpty()) {
-            long start = remaining.iterator().next();
-            remaining.remove(start);
-            ArrayDeque<Long> queue = new ArrayDeque<>();
-            queue.add(start);
-            int size = 0;
-            while (!queue.isEmpty()) {
-                long key = queue.removeFirst();
-                VoxelWorld.Voxel voxel = byKey.get(key);
-                if (voxel == null) {
-                    continue;
-                }
-                size++;
-                for (int[] delta : neighbors) {
-                    long x = (long) voxel.x() + delta[0];
-                    long y = (long) voxel.y() + delta[1];
-                    long z = (long) voxel.z() + delta[2];
-                    if (x < Integer.MIN_VALUE || x > Integer.MAX_VALUE
-                            || y < Integer.MIN_VALUE || y > Integer.MAX_VALUE
-                            || z < Integer.MIN_VALUE || z > Integer.MAX_VALUE) {
-                        continue;
-                    }
-                    long neighbor = VoxelWorld.key((int) x, (int) y, (int) z);
-                    if (byKey.containsKey(neighbor) && remaining.remove(neighbor)) {
-                        queue.addLast(neighbor);
-                    }
-                }
-            }
-            components++;
-            largestComponent = Math.max(largestComponent, size);
-            if (size == 1) {
-                isolated++;
-            }
-        }
-        if (args != null && args.has("maxComponents")
-                && components > Math.max(1, Json.integer(args, "maxComponents", 1))) {
-            errors.add("连通分量 " + components + " 超过预期上限 " + Json.integer(args, "maxComponents", 1)
-                    + "；可能存在断墙、漏块或错位碎片");
-        } else if (components > 1) {
-            warnings.add("检测到 " + components + " 个连通分量；若应为一个整体，请检查断点");
-        }
-        if (isolated > 0) {
-            warnings.add("检测到 " + isolated + " 个孤立方块");
-        }
-        // 建筑学校验：悬空检测（无支撑路径的方块）+ 可修坐标
-        architectureFloating(byKey, actual, neighbors, out, warnings);
-        // 度量层：土地开发率 + 构件完整度（取代裸覆盖率）
-        developmentMetrics(session, voxels, actual, out);
-        out.addProperty("valid", errors.size() == 0);
-        out.addProperty("blocks", voxels.size());
-        out.add("actualBounds", Json.GSON.toJsonTree(actual == null ? new int[0] : actual.toArray()));
-        if (expected != null) {
-            out.add("expectedBounds", Json.GSON.toJsonTree(expected.toArray()));
-        }
-        out.addProperty("components", components);
-        out.addProperty("largestComponent", largestComponent);
-        out.addProperty("isolatedBlocks", isolated);
-        out.add("facings", facings);
-        out.add("axes", axes);
-        out.add("violationSamples", violationSamples);
-        out.add("errors", errors);
-        out.add("warnings", warnings);
-        out.addProperty("next", errors.size() == 0
-                ? "校验通过；拍摄当前区域多角度预览，确认方向与形状后 submit_build"
-                : "不要提交；先按 errors、实际/预期包围盒和方向统计修正局部模型");
-        return out;
-    }
-
-    /**
-     * 悬空检测：从「下方有实心支撑」或「结构最底层（假定落地）」的方块出发，沿 6 邻接洪泛标记有支撑路径的方块；
-     * 未被标记的即悬空（无支撑的挑檐/碎片），回报数量与可修坐标。
-     */
-    private static void architectureFloating(Map<Long, VoxelWorld.Voxel> byKey, Bounds actual,
-                                             int[][] neighbors, JsonObject out, JsonArray warnings) {
-        if (byKey.isEmpty() || actual == null) {
-            out.addProperty("floatingBlocks", 0);
-            return;
-        }
-        ArrayDeque<Long> queue = new ArrayDeque<>();
-        Set<Long> supported = new HashSet<>();
-        for (Map.Entry<Long, VoxelWorld.Voxel> e : byKey.entrySet()) {
-            VoxelWorld.Voxel v = e.getValue();
-            boolean below = byKey.containsKey(VoxelWorld.key(v.x(), v.y() - 1, v.z()));
-            if (below || v.y() == actual.y1) {
-                if (supported.add(e.getKey())) {
-                    queue.addLast(e.getKey());
-                }
-            }
-        }
-        while (!queue.isEmpty()) {
-            long key = queue.removeFirst();
-            VoxelWorld.Voxel v = byKey.get(key);
-            if (v == null) {
-                continue;
-            }
-            for (int[] d : neighbors) {
-                long nk = VoxelWorld.key(v.x() + d[0], v.y() + d[1], v.z() + d[2]);
-                if (byKey.containsKey(nk) && supported.add(nk)) {
-                    queue.addLast(nk);
-                }
-            }
-        }
-        int floating = byKey.size() - supported.size();
-        out.addProperty("floatingBlocks", floating);
-        if (floating > 0) {
-            JsonArray samples = new JsonArray();
-            for (Map.Entry<Long, VoxelWorld.Voxel> e : byKey.entrySet()) {
-                if (supported.contains(e.getKey())) {
-                    continue;
-                }
-                if (samples.size() >= 32) {
-                    break;
-                }
-                VoxelWorld.Voxel v = e.getValue();
-                samples.add(Json.GSON.toJsonTree(new int[]{v.x(), v.y(), v.z()}));
-            }
-            out.add("floatingSamples", samples);
-            warnings.add("检测到 " + floating + " 格悬空（无支撑路径）；floatingSamples 是可修坐标，"
-                    + "补立柱 / 落地基础或删掉悬空碎片");
-        }
-    }
-
-    /** 度量层：土地开发率（已建列/占地列、相对根选区）+ 构件完整度（意图日志统计），取代裸覆盖率。 */
-    private static void developmentMetrics(Session session, List<VoxelWorld.Voxel> voxels,
-                                           Bounds actual, JsonObject out) {
-        Set<Long> builtColumns = new HashSet<>();
-        for (VoxelWorld.Voxel v : voxels) {
-            builtColumns.add(((long) v.x() << 32) ^ (v.z() & 0xffffffffL));
-        }
-        int developed = builtColumns.size();
-        long footprint = actual == null ? 0 : (long) actual.sizeX() * actual.sizeZ();
-        long regionArea = (long) session.bounds.sizeX() * session.bounds.sizeZ();
-        JsonObject metrics = new JsonObject();
-        metrics.addProperty("developedColumns", developed);
-        metrics.addProperty("footprintColumns", footprint);
-        metrics.addProperty("regionColumns", regionArea);
-        metrics.addProperty("developmentRate", footprint <= 0 ? 0 : ratio4((double) developed / footprint));
-        metrics.addProperty("regionDevelopmentRate", regionArea <= 0 ? 0 : ratio4((double) developed / regionArea));
-        JsonObject components = new JsonObject();
-        boolean hasWall = false;
-        boolean hasRoof = false;
-        boolean hasFloor = false;
-        if (session.intents != null) {
-            for (Components.Intent intent : session.intents) {
-                components.addProperty(intent.type(), Json.integer(components, intent.type(), 0) + 1);
-                switch (intent.type()) {
-                    case "wall", "tower" -> hasWall = true;
-                    case "room" -> {
-                        hasWall = true;
-                        hasFloor = true;
-                    }
-                    case "roof" -> hasRoof = true;
-                    case "floor", "terrace" -> hasFloor = true;
-                    default -> { }
-                }
-            }
-        }
-        metrics.add("componentCounts", components);
-        metrics.addProperty("hasWall", hasWall);
-        metrics.addProperty("hasRoof", hasRoof);
-        metrics.addProperty("hasFloor", hasFloor);
-        if (hasWall && !hasRoof) {
-            metrics.addProperty("completenessHint", "有墙无屋顶：建筑尚未闭合，补 roof 构件");
-        }
-        out.add("development", metrics);
-    }
-
-    private static double ratio4(double v) {
-        return Math.round(v * 10000) / 10000.0;
-    }
-
-    private static void collectDirectionalProperty(JsonObject out, VoxelWorld.Voxel voxel, String property) {
-        String full = voxel.fullState();
-        int begin = full.indexOf('[');
-        if (begin < 0 || !full.endsWith("]")) {
-            return;
-        }
-        String block = full.substring(0, begin);
-        String state = full.substring(begin + 1, full.length() - 1);
-        for (String entry : state.split(",")) {
-            String[] pair = entry.trim().split("=", 2);
-            if (pair.length == 2 && property.equals(pair[0])) {
-                JsonObject counts = out.getAsJsonObject(block);
-                if (counts == null) {
-                    counts = new JsonObject();
-                    out.add(block, counts);
-                }
-                counts.addProperty(pair[1], Json.integer(counts, pair[1], 0) + 1);
-            }
-        }
-    }
-
-    private static void symmetryErrors(Map<Long, VoxelWorld.Voxel> voxels, Bounds reference,
-                                       boolean mirrorX, JsonArray errors) {
-        int missing = 0;
-        JsonArray samples = new JsonArray();
-        for (VoxelWorld.Voxel voxel : voxels.values()) {
-            long mx = mirrorX ? (long) reference.x1 + reference.x2 - voxel.x() : voxel.x();
-            long mz = mirrorX ? voxel.z() : (long) reference.z1 + reference.z2 - voxel.z();
-            if (mx < Integer.MIN_VALUE || mx > Integer.MAX_VALUE || mz < Integer.MIN_VALUE || mz > Integer.MAX_VALUE) {
-                continue;
-            }
-            VoxelWorld.Voxel other = voxels.get(VoxelWorld.key((int) mx, voxel.y(), (int) mz));
-            if (other == null || !other.block().equals(voxel.block())) {
-                missing++;
-                if (samples.size() < 16) {
-                    samples.add(Json.GSON.toJsonTree(new int[]{(int) mx, voxel.y(), (int) mz}));
-                }
-            }
-        }
-        if (missing > 0) {
-            JsonObject detail = new JsonObject();
-            detail.addProperty("axis", mirrorX ? "X" : "Z");
-            detail.addProperty("missing", missing);
-            detail.add("expectedSamples", samples);
-            errors.add(detail);
-        }
+        if (!session.intentProblem.isBlank()) throw new IllegalStateException(session.intentProblem);
+        AtomicFiles.text(intentFile(session), Components.encode(intentScope(session),session.intents));
     }
 
     /** 会改动本地体素世界的工具；其余（read_state/capture/validate_build 等）只读。 */
@@ -1710,14 +1406,12 @@ public final class ClientBuildHost {
     /**
      * 多 Agent 强制分区守卫：≥2 个注册 Agent 并行时，外部 Agent 不得直接在根区（root）建模，
      * 必须先 create_region 划出互不重叠的子区并 focus_region 聚焦。根区只作工程总范围，
-     * 由主 Agent 统筹分区与验收（review_build）。单 Agent / 魔杖路径不受影响；force=true 可临时绕过。
+     * 由主 Agent 统筹分区与验收（review_build）。单 Agent / 魔杖路径不受影响；force 不影响权限校验。
      * 返回 true 表示已拦截并回执错误，调用方应立即 return。
      */
     private boolean multiAgentRootBlocked(String name, JsonObject args, String taskId,
                                           Session session, CompletableFuture<JsonObject> future) {
-        if (!BuilderConfig.requireSubregionsMultiAgent()
-                || !PARTITION_REQUIRED_TOOLS.contains(name)
-                || Json.bool(args, "force", false)) {
+        if (!BuilderConfig.requireSubregionsMultiAgent() || !PARTITION_REQUIRED_TOOLS.contains(name)) {
             return false;
         }
         if (agents.size() < 2 || agents.byTask(taskId) == null) {
@@ -1730,17 +1424,12 @@ public final class ClientBuildHost {
                 + "请 create_region 在根区内划出你负责的子区（各 Agent 子区边界互不重叠、按结构缝切分），"
                 + "再 focus_region 聚焦该子区后重试。根区只作工程总范围，由主 Agent 统筹分区，"
                 + "建造完成后主 Agent 用 review_build 检查邻区衔接 / 错位 / 质量。"
-                + "确需在根区建模可传 force=true（不推荐）。"));
+                + "force 不绕过空间限制。"));
         return true;
     }
 
-    /**
-     * 是否有未提交改动。不能只看 world.size() 与上次提交的差：纯删除会让净增量为 0 甚至负数，
-     * 那样切聚焦/改选区就会静默丢掉这些删除。版本号与体积任一不一致都算有改动。
-     */
     private boolean hasUnsubmitted(Session session) {
-        return session != null && (session.revision != session.submittedRevision
-                || session.world.size() != session.blocksAtLastSubmit);
+        return session != null && session.draft.dirty(session.world);
     }
 
     private void submitTool(String name, JsonObject args, CompletableFuture<JsonObject> future) {
@@ -1770,24 +1459,12 @@ public final class ClientBuildHost {
         if (multiAgentRootBlocked(name, args, taskId, session, future)) {
             return;
         }
-        // 准入控制：单 Agent 本地体量上限。实测 5 路各持 20 万–100 万格直接把客户端压崩，
-        // 这里在写入前就拒绝，并给出「先提交再清空」的可执行出路，而不是等 OOM。
-        if (MUTATING_TOOLS.contains(name)
-                && session.world.size() >= BuilderConfig.maxLocalVoxelsPerAgent()) {
-            future.complete(error("本地体素已达上限 " + BuilderConfig.maxLocalVoxelsPerAgent()
-                    + " 格（准入控制）。请先 submit_build 把这一段落进世界，"
-                    + "再用 clear_local 清空局部世界后继续下一段；"
-                    + "或调高 limits.maxLocalVoxelsPerAgent"));
-            return;
-        }
+        // 每次新增位置均由 VoxelWorld 校验容量，满额后仍允许删除或同坐标换材质。
         poolFor(taskId).submit(() -> {
             try {
                 ToolExecutor.Outcome outcome = session.executor.execute(
                         new ToolExecutor.ToolCall("local_" + (++callSeq), name, Json.GSON.toJson(args)));
                 session.collect(outcome);
-                if (MUTATING_TOOLS.contains(name)) {
-                    session.revision++;
-                }
                 JsonElement parsed;
                 try {
                     parsed = Json.GSON.fromJson(outcome.result, JsonElement.class);
@@ -1805,14 +1482,9 @@ public final class ClientBuildHost {
                 } else {
                     out.add("result", parsed == null ? new JsonObject() : parsed);
                 }
-                out.addProperty("localOnly", true);
-                out.addProperty("submitHint",
-                        "以上改动只在客户端本地（拍得到、世界看不到）；这一段确认后就立刻 submit_build，"
-                                + "不要攒到最后一次性提交");
-                int delta = session.world.size() - session.blocksAtLastSubmit;
-                if (delta >= 1500) {
-                    out.addProperty("warning", "距上次提交已新增 " + delta
-                            + " 格：立刻调用 submit_build 把这段落进世界");
+                if (MUTATING_TOOLS.contains(name)) {
+                    out.addProperty("localOnly", true);
+                    if (hasUnsubmitted(session)) out.addProperty("next", "validate_build");
                 }
                 future.complete(out);
                 logLine(held.taskId(), name + " 完成，本地累计 " + session.world.size()
@@ -1847,37 +1519,67 @@ public final class ClientBuildHost {
         if (multiAgentRootBlocked("build_component", args, taskId, session, future)) {
             return;
         }
-        if (session.world.size() >= BuilderConfig.maxLocalVoxelsPerAgent()) {
-            future.complete(error("本地体素已达上限 " + BuilderConfig.maxLocalVoxelsPerAgent()
-                    + " 格（准入控制）：先 submit_build 落盘，再 clear_local 清空后继续"));
-            return;
-        }
         String type = Json.str(args, "type", "");
         String kind = type == null ? "" : type.trim().toLowerCase();
         if (!Components.TYPES.contains(kind)) {
             future.complete(error("未知构件类型：" + type + "；可用：" + String.join(" / ", Components.TYPES)));
             return;
         }
-        Bounds extent = componentExtent(args, session.bounds);
-        long columns = (long) extent.sizeX() * extent.sizeZ();
-        if (columns > 100000) {
-            future.complete(error("构件占地 " + columns + " 列过大（>100000）：请拆成多个小构件分段建造"));
+        if (!session.intentProblem.isBlank()) {
+            future.complete(error(session.intentProblem));
             return;
         }
-        Map<Long, TerrainSurvey.Column> ground = sampleGroundColumns(extent, session.bounds);
-        ComponentContext.GroundSampler sampler = ComponentContext.snapshot(ground);
-        poolFor(taskId).submit(() -> {
-            try {
-                JsonObject out = Components.build(kind, args, session.world, session.bounds,
-                        sampler, BuilderConfig.agentMaxCellsPerCall(), session.intents);
-                session.revision++;
-                persistIntents(session);
-                out.addProperty("localOnly", true);
-                out.addProperty("submitHint", "构件已建在本地（拍得到、世界看不到）；确认后立即 submit_build 落进世界");
-                future.complete(out);
-                logLine(taskId, "build_component " + kind + " 完成，本地累计 " + session.world.size() + " 格");
-            } catch (Exception e) {
-                future.complete(error("build_component 执行异常：" + e));
+        boolean needsGround = !Set.of("roof","arch","stair").contains(kind)
+                && !(kind.equals("floor") && args.has("y") && !Json.bool(args,"foundation",true));
+        Bounds extent = needsGround ? componentExtent(Components.normalize(args),session.bounds) : null;
+        long columns = extent == null ? 0 : extent.sizeXLong()*extent.sizeZLong();
+        if (columns > 100000 || columns < 0) {
+            future.complete(error("构件占地超过 100000 列，请分段生成"));
+            return;
+        }
+        final int baseVersion = session.draft.version;
+        final long revision = session.world.revision();
+        final Map<Long,TerrainSurvey.Column> ground = new HashMap<>();
+        terrainJobs.addLast(new Runnable() {
+            int index;
+            @Override public void run() {
+                try {
+                    var mc = Minecraft.getInstance();
+                    if (sessions.get(taskId)!=session || mc.level==null || session.draft.frozen
+                            || !session.dimension.equals(dimension()) || session.draft.version != baseVersion
+                            || session.world.revision()!=revision) {
+                        future.complete(error("构件采样期间任务或草稿已变化"));
+                        return;
+                    }
+                    long deadline = System.nanoTime()+2_000_000L;
+                    while (index<columns) {
+                        int x = extent.x1 + index % extent.sizeX(), z = extent.z1 + index / extent.sizeX();
+                        index++;
+                        var column = TerrainSurvey.column(mc.level,x,z,session.bounds.y1,session.bounds.y2);
+                        ground.put(ComponentContext.columnKey(x,z),column);
+                        if (System.nanoTime()>=deadline) {
+                            terrainJobs.addLast(this);
+                            return;
+                        }
+                    }
+                    poolFor(taskId).submit(() -> {
+                        try {
+                            if (session.draft.frozen || session.draft.version!=baseVersion || sessions.get(taskId)!=session) {
+                                future.complete(error("构件生成前任务已变化"));
+                                return;
+                            }
+                            JsonObject out = Components.build(kind, args, session.world, session.bounds,
+                                    needsGround ? ComponentContext.snapshot(ground) : null,
+                                    BuilderConfig.agentMaxCellsPerCall(),session.intents,baseVersion);
+                            if (!out.has("error")) {
+                                persistIntents(session);
+                                out.addProperty("next","validate_build");
+                            }
+                            out.addProperty("localOnly",true);
+                            future.complete(out);
+                        } catch (Exception e) { future.complete(error("构件生成或保存失败 " + e.getMessage())); }
+                    });
+                } catch (RuntimeException ex) { future.complete(error("构件采样失败 " + ex.getMessage())); }
             }
         });
     }
@@ -1898,34 +1600,27 @@ public final class ClientBuildHost {
         if (multiAgentRootBlocked("replay_intents", args, taskId, session, future)) {
             return;
         }
+        if (!session.intentProblem.isBlank()) {
+            future.complete(error(session.intentProblem));
+            return;
+        }
         if (session.intents.isEmpty()) {
             future.complete(error("没有可重放的意图日志：先用 build_component 建造"));
             return;
         }
-        // 重放覆盖所有意图的占地：逐意图求并集再预采样
-        Bounds extent = null;
-        for (Components.Intent intent : session.intents) {
-            Bounds e = componentExtent(intent.args(), session.bounds);
-            extent = extent == null ? e : unionXZ(extent, e, session.bounds);
-        }
-        if (extent == null) {
-            extent = session.bounds;
-        }
-        long columns = (long) extent.sizeX() * extent.sizeZ();
-        if (columns > 100000) {
-            future.complete(error("意图总占地 " + columns + " 列过大：请分批重放或先 clear_local 后逐段重建"));
+        if (session.draft.pending!=null || Json.lng(args,"expectedRevision",session.world.revision())!=session.world.revision()
+                || Json.integer(args,"expectedVersion",session.draft.version)!=session.draft.version
+                || !args.has("expectedVersion") && session.intents.stream().anyMatch(i -> i.baseVersion()!=session.draft.version)) {
+            future.complete(error("请先确认在途事务，核对旧意图后传当前 expectedVersion 和 expectedRevision"));
             return;
         }
-        Map<Long, TerrainSurvey.Column> ground = sampleGroundColumns(extent, session.bounds);
-        ComponentContext.GroundSampler sampler = ComponentContext.snapshot(ground);
         List<Components.Intent> snapshot = new ArrayList<>(session.intents);
         poolFor(taskId).submit(() -> {
             try {
                 JsonObject out = Components.replay(snapshot, session.world, session.bounds,
-                        sampler, BuilderConfig.agentMaxCellsPerCall());
-                session.revision++;
+                        BuilderConfig.agentMaxCellsPerCall());
                 out.addProperty("localOnly", true);
-                out.addProperty("submitHint", "重放结果在本地；核对后 submit_build 落进世界");
+                if (!out.has("error")) out.addProperty("next","validate_build");
                 future.complete(out);
                 logLine(taskId, "replay_intents 重放 " + snapshot.size() + " 条意图");
             } catch (Exception e) {
@@ -1942,7 +1637,8 @@ public final class ClientBuildHost {
             return;
         }
         HeldItem held = sessionHandle(taskId);
-        Session session = sessionFor(held);
+        Session session = sessions.get(taskId);
+        if (session == null) session = sessionFor(held);
         if (session == null) {
             future.complete(error("还没有选区：先 claim_bounds"));
             return;
@@ -1950,14 +1646,19 @@ public final class ClientBuildHost {
         boolean force = Json.bool(args, "force", false);
         if (hasUnsubmitted(session) && !force) {
             future.complete(error("还有未提交的改动（本地 " + session.world.size() + " 格）；"
-                    + "先 submit_build 落盘再 clear_local，确要丢弃传 force=true"));
+                    + "先 submit_build 并核对事务终态再 clear_local，确要丢弃传 force=true"));
             return;
         }
         int before = session.world.size();
-        session.world.clear();
-        session.lastSubmitted.clear();
-        session.blocksAtLastSubmit = 0;
-        session.submittedRevision = session.revision;
+        // 先清理旧快照，失败时保持草稿可导出，避免重启后意外复活。
+        if (!session.worldId.isBlank()) {
+            try { java.nio.file.Files.deleteIfExists(dataPath(session,"drafts",".json.gz")); }
+            catch (java.io.IOException ex) {
+                future.complete(error("清理本地快照失败，草稿已保留 " + ex.getMessage()));
+                return;
+            }
+        }
+        sessions.remove(taskId, session);
         JsonObject out = new JsonObject();
         out.addProperty("cleared", before);
         out.addProperty("localSize", 0);
@@ -1981,86 +1682,113 @@ public final class ClientBuildHost {
         }
         int margin = Math.max(0, Math.min(64, Json.integer(args, "margin", 12)));
         int budget = Math.max(10000, Math.min(300000, Json.integer(args, "terrainBudget", 150000)));
-        Bounds b = session.bounds;
-        Bounds terrainBox = new Bounds(b.x1 - margin, b.y1, b.z1 - margin,
-                b.x2 + margin, b.y2, b.z2 + margin);
-        int[] stats = new int[1];
-        List<Placement> terrain = sampleTerrain(terrainBox, budget, stats);
-        poolFor(taskId).submit(() -> {
-            try {
-                ToolExecutor.Outcome outcome = session.executor.captureWithTerrain(
-                        args, terrain, terrainBox, stats[0]);
-                session.collect(outcome);
-                if (outcome.result == null) {
-                    future.complete(error("渲染失败，无回执"));
-                    return;
-                }
-                JsonObject out = JsonParser.parseString(outcome.result).getAsJsonObject();
-                future.complete(out);
-                logLine(taskId, outcome.log);
-            } catch (Exception e) {
-                future.complete(error("capture(world) 失败：" + e.getMessage()));
+        ClientState state = states.get(taskId);
+        if (state == null || state.rootBounds() == null || !session.matches(state)) {
+            future.complete(error("需要已同步的项目范围"));
+            return;
+        }
+        Bounds root = state.rootBounds();
+        Bounds b = session.bounds.copy();
+        for (ClientState related : states.values()) {
+            if (!state.worldId.equals(related.worldId) || !state.projectId.equals(related.projectId)
+                    || !state.dimension.equals(related.dimension)) continue;
+            for (ClientState.RegionItem region : related.safeRegions()) {
+                if (region.confirmedVersion > 0 && region.bounds() != null && root.contains(region.bounds()))
+                    b = unionXZ(b,region.bounds(),root);
+            }
+        }
+        if (args.has("cameras")) for (var element : args.getAsJsonArray("cameras")) {
+            if (!element.isJsonObject()) continue;
+            JsonObject camera = element.getAsJsonObject();
+            int x = (int)Math.floor(Json.dbl(camera,"x",b.x1));
+            int z = (int)Math.floor(Json.dbl(camera,"z",b.z1));
+            x = Math.max(root.x1, Math.min(root.x2,x));
+            z = Math.max(root.z1, Math.min(root.z2,z));
+            b.x1 = Math.min(x,b.x1); b.x2 = Math.max(x,b.x2);
+            b.z1 = Math.min(z,b.z1); b.z2 = Math.max(z,b.z2);
+        }
+        Bounds terrainBox = new Bounds(Math.max(root.x1,b.x1-margin),root.y1,Math.max(root.z1,b.z1-margin),
+                Math.min(root.x2,b.x2+margin),root.y2,Math.min(root.z2,b.z2+margin));
+        TerrainCapture scan = new TerrainCapture(Minecraft.getInstance().level,terrainBox,budget);
+        int version = state.version;
+        long revision = session.world.revision();
+        JsonObject request = new JsonObject();
+        request.addProperty("agentId", Json.str(args,"agentId",""));
+        request.addProperty("version",version);
+        request.addProperty("permissionVersion",state.permissionVersion);
+        request.addProperty("limit",budget);
+        request.add("region", Json.GSON.toJsonTree(terrainBox.toArray()));
+        var index = new CompletableFuture<JsonObject>();
+        sendQuery("preview_index",request,index);
+        terrainJobs.addLast(new Runnable() {
+            private boolean indexed;
+            @Override public void run() {
+                try {
+                    ClientState latest = states.get(taskId);
+                    if (latest == null || sessions.get(taskId) != session || !session.matches(latest)
+                            || latest.version != version || session.world.revision() != revision
+                            || !session.dimension.equals(dimension())) {
+                        future.complete(error("预览采样期间任务或草稿已变化"));
+                        return;
+                    }
+                    if (!indexed) {
+                        if (!index.isDone()) { terrainJobs.addLast(this); return; }
+                        JsonObject answer = index.join();
+                        if (answer.has("error")) { future.complete(answer); return; }
+                        scan.project(answer);
+                        indexed = true;
+                    }
+                    if (!scan.advance(System.nanoTime()+3_000_000L)) {
+                        terrainJobs.addLast(this);
+                        return;
+                    }
+                    // 删除已确认坐标时可能从稀疏表移除，仍需从背景中抹去。
+                    if (Json.bool(args,"includeDraft",true)) {
+                        var overlay = session.world.snapshot();
+                        scan.blocks.removeIf(p -> !overlay.containsKey(p.key()) && session.draft.baseline.containsKey(p.key()));
+                    }
+                    poolFor(taskId).submit(() -> {
+                        try {
+                            ToolExecutor.Outcome outcome = session.executor.captureWithTerrain(
+                                    args,scan.blocks,terrainBox,scan.unloaded());
+                            if (sessions.get(taskId) != session || session.world.revision() != revision
+                                    || session.draft.frozen || session.draft.version != version) {
+                                future.complete(error("渲染期间草稿已变化，请重新预览"));
+                                return;
+                            }
+                            session.collect(outcome);
+                            JsonObject out = JsonParser.parseString(outcome.result).getAsJsonObject();
+                            scan.describe(out);
+                            out.addProperty("revision",revision);
+                            out.addProperty("baseVersion",version);
+                            request.add("projectSnapshot",out.get("projectSnapshot"));
+                            mainQueue.add(() -> verifyCapture(taskId,session,revision,version,request,out,future));
+                            logLine(taskId,outcome.log);
+                        } catch (Exception e) { future.complete(error("渲染失败 " + e.getMessage())); }
+                    });
+                } catch (Exception e) { future.complete(error("预览采样失败 " + e.getMessage())); }
             }
         });
     }
 
-    /**
-     * 采样真实地形：逐列自顶向下取地表外壳（树冠多取几层），跳过空气；水只记表面。
-     * 在主线程调用（读 mc.level）。unloadedOut[0] 回填未加载列数。
-     */
-    private static List<Placement> sampleTerrain(Bounds box, int budget, int[] unloadedOut) {
-        List<Placement> out = new ArrayList<>();
-        ClientLevel level = Minecraft.getInstance().level;
-        if (level == null) {
-            return out;
+    private void verifyCapture(String taskId, Session session, long revision, int version, JsonObject request,
+                               JsonObject result, CompletableFuture<JsonObject> future) {
+        if (sessions.get(taskId)!=session || !taskId.equals(targetTask(request))) {
+            future.complete(error("预览任务已变化"));
+            return;
         }
-        int unloaded = 0;
-        int minY = level.getMinBuildHeight();
-        int topProbe = level.getMaxBuildHeight() - 1;
-        for (int x = box.x1; x <= box.x2 && out.size() < budget; x++) {
-            for (int z = box.z1; z <= box.z2 && out.size() < budget; z++) {
-                if (!level.isLoaded(new BlockPos(x, topProbe, z))) {
-                    unloaded++;
-                    continue;
-                }
-                int top = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types
-                        .MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
-                if (top < minY) {
-                    continue;
-                }
-                String topId = BuiltInRegistries.BLOCK.getKey(
-                        level.getBlockState(new BlockPos(x, top, z)).getBlock()).toString();
-                boolean tree = topId.endsWith("_leaves") || topId.endsWith("_log") || topId.endsWith("_wood");
-                int depth = tree ? 24 : 6;
-                int lo = Math.max(minY, top - depth);
-                boolean waterSeen = false;
-                for (int y = top; y >= lo && out.size() < budget; y--) {
-                    BlockState st = level.getBlockState(new BlockPos(x, y, z));
-                    if (st.isAir()) {
-                        continue;
-                    }
-                    if (!st.getFluidState().isEmpty()) {
-                        if (!waterSeen) {
-                            out.add(new Placement(x, y, z, "minecraft:water", ""));
-                            waterSeen = true;
-                        }
-                        continue;
-                    }
-                    String id = BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString();
-                    out.add(new Placement(x, y, z, id, stateProps(st)));
-                }
-            }
-        }
-        unloadedOut[0] = unloaded;
-        return out;
-    }
-
-    /** BlockState.toString() 形如 minecraft:oak_stairs[facing=east,half=bottom]，取出属性串。 */
-    private static String stateProps(BlockState st) {
-        String s = st.toString();
-        int b = s.indexOf('[');
-        int e = s.lastIndexOf(']');
-        return (b >= 0 && e > b) ? s.substring(b + 1, e) : "";
+        CompletableFuture<JsonObject> check = new CompletableFuture<>();
+        check.whenComplete((reply, failure) -> {
+            if (failure!=null || reply==null) future.complete(error("预览版本未确认 "+failure));
+            else if (reply.has("error")) future.complete(reply);
+            else if (!request.get("projectSnapshot").equals(reply.get("projectSnapshot"))
+                    || sessions.get(taskId)!=session || session.world.revision()!=revision
+                    || session.draft.frozen || session.draft.version!=version) {
+                future.complete(error("预览期间项目发生变化，请重新取景"));
+            } else future.complete(result);
+        });
+        try { sendQuery("preview_index",request,check); }
+        catch (RuntimeException failure) { check.completeExceptionally(failure); }
     }
 
     /**
@@ -2084,6 +1812,10 @@ public final class ClientBuildHost {
             future.complete(error("本 Agent 还没有认领选区：先 claim_bounds 再删世界方块"));
             return;
         }
+        if (hasUnsubmitted(session)) {
+            future.complete(error("真实世界删除不能与其它草稿或在途提交合并"));
+            return;
+        }
         boolean all = Json.bool(args, "all", false);
         boolean confirm = Json.bool(args, "confirm", false);
         if (all && !confirm) {
@@ -2098,15 +1830,9 @@ public final class ClientBuildHost {
         JsonArray blocks = args.getAsJsonArray("blocks");
         if (blocks != null) {
             for (JsonElement el : blocks) {
-                if (targets.size() >= cap) {
-                    break;
-                }
-                try {
-                    JsonArray it = el.getAsJsonArray();
-                    targets.add(new int[]{it.get(0).getAsInt(), it.get(1).getAsInt(), it.get(2).getAsInt()});
-                } catch (Exception ignored) {
-                    // 跳过坏条目
-                }
+                JsonArray it = el.getAsJsonArray();
+                if (it.size() != 3) throw new IllegalArgumentException("删除坐标需为三元组");
+                targets.add(new int[]{Json.exactInteger(it.get(0)),Json.exactInteger(it.get(1)),Json.exactInteger(it.get(2))});
             }
         }
         if (args.has("region")) {
@@ -2132,12 +1858,7 @@ public final class ClientBuildHost {
             try {
                 ShapeLanguage.Compiled compiled = ShapeLanguage.compile(spec, session.bounds,
                         BuilderConfig.agentMaxCellsPerCall());
-                for (int[] cell : compiled.cells()) {
-                    if (targets.size() >= cap) {
-                        break;
-                    }
-                    targets.add(cell);
-                }
+                targets.addAll(compiled.cells());
             } catch (ShapeLanguage.ShapeException e) {
                 future.complete(error("region/shape 解析失败：" + e.getMessage()));
                 return;
@@ -2153,12 +1874,20 @@ public final class ClientBuildHost {
             future.complete(error("世界尚未加载"));
             return;
         }
+        if (targets.size() > cap) {
+            future.complete(CommitProtocol.admission(targets.size(),0,cap,false,0));
+            return;
+        }
+        Map<Long, CommitProtocol.Entry> previous = new LinkedHashMap<>();
         List<int[]> toAir = new ArrayList<>();
         for (int[] c : targets) {
-            if (!session.bounds.contains(c[0], c[1], c[2])) {
-                continue;
+            BlockPos at = new BlockPos(c[0],c[1],c[2]);
+            String denied = session.world.validate(c[0], c[1], c[2], "minecraft:air");
+            if (denied != null || !level.isLoaded(at)) {
+                future.complete(error((denied == null ? "区块未加载" : denied) + " " + at));
+                return;
             }
-            BlockState st = level.getBlockState(new BlockPos(c[0], c[1], c[2]));
+            BlockState st = level.getBlockState(at);
             if (st.isAir()) {
                 continue;
             }
@@ -2166,20 +1895,34 @@ public final class ClientBuildHost {
             if (!filter.isEmpty() && !filter.contains(id)) {
                 continue;
             }
-            toAir.add(c);
+            if (level.getBlockEntity(at) != null || VoxelWorld.isAir(session.world.get(c[0],c[1],c[2]))) {
+                future.complete(error("存在方块实体或与已确认净空冲突 " + at));
+                return;
+            }
+            var snapshot = new CommitProtocol.Entry(c[0],c[1],c[2],baocup.builder.agent.BlockStates.full(st));
+            if (previous.putIfAbsent(snapshot.key(), snapshot) == null) toAir.add(c);
         }
         // 3) 写空气墓碑到本地世界（覆盖既有本地体素），revision++
         VoxelWorld.WriteResult wr = new VoxelWorld.WriteResult();
         for (int[] c : toAir) {
             session.world.write(wr, c[0], c[1], c[2], "minecraft:air", "", false);
         }
-        session.revision++;
+        if (!wr.rejections.isEmpty()) {
+            JsonObject partial = error("删除暂存不完整，未提交。请核对 export_draft");
+            partial.addProperty("code","PARTIAL");
+            partial.addProperty("accepted",wr.placed);
+            partial.addProperty("rejected",wr.rejections.size());
+            future.complete(partial);
+            return;
+        }
         int removed = wr.placed;
         logLine(taskId, "remove_blocks(world) 标记 " + removed + " 格真实方块为空气，自动提交");
         // 4) 自动提交把空气推到服务端清除；完成后把删除计数补进回执
-        JsonObject submitArgs = new JsonObject();
-        submitArgs.addProperty("taskId", taskId);
+        JsonObject submitArgs = args.deepCopy();
         submitArgs.addProperty("auto", true);
+        submitArgs.addProperty("expectedWorldHash", CommitProtocol.hash(previous.values().stream().sorted(
+                java.util.Comparator.comparingInt(CommitProtocol.Entry::y).thenComparingInt(CommitProtocol.Entry::x)
+                        .thenComparingInt(CommitProtocol.Entry::z)).toList()));
         CompletableFuture<JsonObject> submitFuture = new CompletableFuture<>();
         submitBuild(submitArgs, submitFuture);
         submitFuture.whenComplete((res, err) -> {
@@ -2189,7 +1932,8 @@ public final class ClientBuildHost {
             }
             if (res != null) {
                 res.addProperty("scope", "world");
-                res.addProperty("removedWorldBlocks", removed);
+                res.addProperty("requestedWorldRemovals", removed);
+                res.addProperty("removedWorldBlocks", 0); // 异步提交，完成量只从同号终态读取。
             }
             future.complete(res);
         });
@@ -2233,6 +1977,12 @@ public final class ClientBuildHost {
         }
         if (args.has("path") && args.get("path").isJsonArray()) {
             for (JsonElement el : args.getAsJsonArray("path")) {
+                if (el.isJsonArray() && el.getAsJsonArray().size() == 2) {
+                    int x = el.getAsJsonArray().get(0).getAsInt(), z = el.getAsJsonArray().get(1).getAsInt();
+                    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+                    found = true;
+                }
                 if (el.isJsonObject() && el.getAsJsonObject().has("x") && el.getAsJsonObject().has("z")) {
                     int x = el.getAsJsonObject().get("x").getAsInt();
                     int z = el.getAsJsonObject().get("z").getAsInt();
@@ -2279,29 +2029,16 @@ public final class ClientBuildHost {
         if (!found) {
             return fallback;
         }
-        minX -= 3; minZ -= 3; maxX += 3; maxZ += 3;
-        return new Bounds(minX, fallback.y1, minZ, maxX, fallback.y2, maxZ);
+        int margin = Math.max(3,Json.integer(args,"thick",1)/2+1);
+        if (minX < fallback.x1 || minZ < fallback.z1 || maxX > fallback.x2 || maxZ > fallback.z2)
+            throw new IllegalArgumentException("构件足迹越出聚焦区");
+        return new Bounds(Math.max(minX-margin,fallback.x1),fallback.y1,Math.max(minZ-margin,fallback.z1),
+                Math.min(maxX+margin,fallback.x2),fallback.y2,Math.min(maxZ+margin,fallback.z2));
     }
 
     private static Bounds unionXZ(Bounds a, Bounds b, Bounds ySource) {
         return new Bounds(Math.min(a.x1, b.x1), ySource.y1, Math.min(a.z1, b.z1),
                 Math.max(a.x2, b.x2), ySource.y2, Math.max(a.z2, b.z2));
-    }
-
-    /** 主线程逐列预采样地形快照（只读地表附近几格，成本低）。 */
-    private static Map<Long, TerrainSurvey.Column> sampleGroundColumns(Bounds extent, Bounds yRange) {
-        Map<Long, TerrainSurvey.Column> map = new HashMap<>();
-        ClientLevel level = Minecraft.getInstance().level;
-        if (level == null) {
-            return map;
-        }
-        for (int x = extent.x1; x <= extent.x2; x++) {
-            for (int z = extent.z1; z <= extent.z2; z++) {
-                TerrainSurvey.Column c = TerrainSurvey.column(level, x, z, yRange.y1, yRange.y2);
-                map.put(ComponentContext.columnKey(x, z), c);
-            }
-        }
-        return map;
     }
 
     /**
@@ -2339,8 +2076,8 @@ public final class ClientBuildHost {
         Session existing = sessions.get(held.taskId());
         if (hasUnsubmitted(existing)) {
             future.complete(error("还有未提交的建模改动（本地 " + existing.world.size()
-                    + " 格，上次提交 " + existing.blocksAtLastSubmit + " 格）；改选区会重置本地 VoxelWorld，"
-                    + "请先调用 submit_build 落盘，再调用 request_bounds"));
+                    + " 格，上次提交 " + existing.draft.baseline.size() + " 格）；改选区会重置本地 VoxelWorld，"
+                    + "请先调用 submit_build 并核对事务终态，再调用 request_bounds"));
             return;
         }
         JsonArray box = args.getAsJsonArray("bounds");
@@ -2367,171 +2104,146 @@ public final class ClientBuildHost {
                 held.taskId(), "bounds", Json.GSON.toJson(payload)));
         // 5 秒（100 tick）足够服务端处理 + 物品同步；超时只回 pending，请求本身仍然生效
         pendingBounds = new PendingBounds(future, target, held.taskId(), reason, 100);
-        sessions.remove(held.taskId());
         logLine(held.taskId(), "提交范围 " + describe(target) + "（" + bounds.volume() + " 格）"
                 + (reason.isBlank() ? "" : "：" + reason));
     }
 
-    /** 只保留相对上次提交的变化；被删掉的格子以 minecraft:air 返回，让服务端擦除。 */
-    static List<VoxelWorld.Voxel> computeChanges(
-            Map<Long, VoxelWorld.Voxel> previous, Map<Long, VoxelWorld.Voxel> current) {
-        List<VoxelWorld.Voxel> changes = new ArrayList<>();
-        for (Map.Entry<Long, VoxelWorld.Voxel> entry : current.entrySet()) {
-            VoxelWorld.Voxel old = previous.get(entry.getKey());
-            if (old == null || !old.fullState().equals(entry.getValue().fullState())) {
-                changes.add(entry.getValue());
-            }
-        }
-        for (Map.Entry<Long, VoxelWorld.Voxel> entry : previous.entrySet()) {
-            if (!current.containsKey(entry.getKey())) {
-                VoxelWorld.Voxel old = entry.getValue();
-                changes.add(new VoxelWorld.Voxel(old.x(), old.y(), old.z(),
-                        "minecraft:air", ""));
-            }
-        }
-        return changes;
+    static List<VoxelWorld.Voxel> computeChanges(Map<Long, VoxelWorld.Voxel> previous,
+                                                   Map<Long, VoxelWorld.Voxel> current) {
+        return Draft.diff(previous, current);
     }
 
-    /**
-     * 增量提交：只发「自上次提交以来变化的格子」，不再每次全量重发整个 VoxelWorld。
-     * 本地删掉的格子会以 minecraft:air 发给服务端，让删除真正传播到世界。
-     * 每包最多 BATCH_BLOCKS 格，最后一批带 last=true。
-     */
     private void submitBuild(JsonObject args, CompletableFuture<JsonObject> future) {
-        String taskId = targetTask(args);
-        if (taskId == null) {
-            future.complete(error(Json.str(args, "agentId", "").isBlank()
-                    ? "请让玩家手持「外部建造手杖」并选好坐标，或先 agent_register + claim_bounds"
-                    : "未知 agentId；先调用 agent_register 注册"));
+        String task = targetTask(args);
+        Session session = task == null ? null : sessions.get(task);
+        ClientState state = task == null ? null : states.get(task);
+        if (session == null || state == null || state.worldId.isBlank() || session.draft.frozen
+                || !state.dimension.equals(dimension())) {
+            future.complete(error("草稿未同步、已冻结或维度已改变，请先核对 get_context"));
             return;
         }
-        // 排队中的认领还没拿到空间：客户端先拦下，避免服务端拒收但回执仍报 submitted
-        AgentRegistry.Slot slot = agents.byTask(taskId);
-        if (slot != null && "WAITING".equals(slot.claimState)) {
-            future.complete(error("认领仍在排队，空间还没轮到你，不能提交；"
-                    + "先 renew_claim / agent_heartbeat 续租并轮询到 state=ACTIVE，"
-                    + "或用 list_claims 看前面排了几位"));
+        AgentRegistry.Slot slot = agents.byTask(task);
+        if (slot != null && (!"ACTIVE".equals(slot.claimState) || slot.claimId.isBlank())) {
+            future.complete(error("需要有效的 ACTIVE 认领"));
             return;
         }
-        HeldItem held = sessionHandle(taskId);
-        Session session = sessions.get(taskId);
-        if (session == null) {
-            future.complete(error("本地还没有任何建模；先用 draw_shape / place_blocks"));
+        if (session.draft.pending != null) {
+            JsonObject busy = error("上批尚未确认，先查该事务");
+            busy.addProperty("code", "BUSY");
+            busy.addProperty("commitId", session.draft.pending.header().commitId());
+            busy.addProperty("retryAfterMs", 1000);
+            future.complete(busy);
             return;
         }
-        Map<Long, VoxelWorld.Voxel> current = new LinkedHashMap<>();
-        for (VoxelWorld.Voxel voxel : session.world.all()) {
-            current.put(VoxelWorld.key(voxel.x(), voxel.y(), voxel.z()), voxel);
-        }
-        List<VoxelWorld.Voxel> changes = computeChanges(session.lastSubmitted, current);
-        if (changes.isEmpty()) {
-            JsonObject out = new JsonObject();
-            out.addProperty("submitted", 0);
-            out.addProperty("note", "自上次提交以来没有任何变化，无需提交；"
-                    + "继续建模或删除后再调用");
+        if (args.has("expectedRevision") && args.get("expectedRevision").getAsLong() != session.world.revision()
+                || args.has("expectedVersion") && Json.integer(args, "expectedVersion", -1) != state.version) {
+            JsonObject out = error("待提交草稿或基准版本与校验结果不一致");
+            out.addProperty("code", "STALE");
             future.complete(out);
             return;
         }
-        // 背压准入：先问服务端「现在能不能提交」，再决定发不发。宁可慢，不可崩、不可丢。
-        boolean force = Json.bool(args, "force", false);
-        JsonObject admissionArgs = new JsonObject();
-        admissionArgs.addProperty("agentId", Json.str(args, "agentId", ""));
-        admissionArgs.addProperty("blocks", changes.size());
+        var pending = session.draft.freeze(state, slot == null ? "" : slot.claimId, session.world.revision(),
+                Json.str(args, "summary", ""), session.world.snapshot(), Json.str(args, "expectedWorldHash", ""),
+                Json.str(args, "commitId", java.util.UUID.randomUUID().toString()), Json.str(args, "expectedDeltaHash", ""));
+        if (pending == null) {
+            JsonObject out = new JsonObject();
+            out.addProperty("submitted", 0);
+            out.addProperty("code", "NO_CHANGE");
+            out.addProperty("version", state.version);
+            out.addProperty("revision", session.world.revision());
+            future.complete(out);
+            return;
+        }
+        var h = pending.header();
+        JsonObject request = new JsonObject();
+        request.addProperty("agentId", Json.str(args, "agentId", ""));
+        request.addProperty("requestedBlocks", h.total());
         CompletableFuture<JsonObject> admission = new CompletableFuture<>();
-        sendQuery("submit_admission", admissionArgs, admission);
-        admission.whenComplete((adm, err) -> mainQueue.add(() -> {
-            if (err != null || adm == null || adm.has("error")) {
-                future.complete(error("提交准入查询失败："
-                        + (adm != null ? Json.str(adm, "error", "") : String.valueOf(err))));
-                return;
-            }
-            if (!Json.bool(adm, "allowed", false)) {
-                JsonObject out = error(Json.str(adm, "reason", "写队列已满，暂缓提交"));
-                out.addProperty("throttled", true);
-                out.addProperty("retryAfterMs", Json.integer(adm, "retryAfterMs", 1000));
-                out.addProperty("pendingBlocks", Json.integer(adm, "pendingBlocks", 0));
-                out.addProperty("capacity", Json.integer(adm, "capacity", 0));
-                future.complete(out);
-                return;
-            }
-            // 上一批必须先落盘（durable）再发下一批：小步频繁提交，崩溃不丢。
-            if (adm.has("previousSubmit") && !force) {
-                JsonObject prev = adm.getAsJsonObject("previousSubmit");
-                if (!Json.bool(prev, "durable", false)) {
-                    JsonObject out = error("上一批提交尚未落盘（durable=false）；"
-                            + "请轮询 get_build_status 到 done=true 再提交，或传 force=true 强行追加");
-                    out.addProperty("retryAfterMs", 1500);
-                    future.complete(out);
+        admission.whenComplete((adm, err) -> {
+            boolean sent = false;
+            try {
+                if (adm == null || err != null || !Json.bool(adm, "allowed", false)) {
+                    session.draft.pending = null;
+                    future.complete(adm == null ? error("提交准入查询失败") : adm);
                     return;
                 }
+                if (!task.equals(targetTask(request)) || sessions.get(task) != session || session.draft.frozen
+                        || !h.dimension().equals(dimension()) || Json.integer(adm, "version", -1) != h.baseVersion()
+                        || !h.worldId().equals(Json.str(adm, "worldId", ""))
+                        || !h.permissionVersion().equals(Json.str(adm, "permissionVersion", ""))) {
+                    session.draft.pending = null;
+                    session.draft.frozen = true;
+                    future.complete(error("提交基线或权限发生变化，已冻结草稿"));
+                    return;
+                }
+                persistDraft(session);
+                sent = true;
+                sendBatches(pending, null);
+                int removed = (int) pending.batches().stream().flatMap(b -> b.blocks().stream())
+                        .filter(e -> e.placement().air()).count();
+                JsonObject out = new JsonObject();
+                out.addProperty("taskId", task);
+                out.addProperty("commitId", h.commitId());
+                out.addProperty("baseVersion", h.baseVersion());
+                out.addProperty("revision", h.revision());
+                out.addProperty("submitted", h.total());
+                out.addProperty("regionId", h.regionId());
+                out.addProperty("deltaHash", h.deltaHash());
+                out.addProperty("changed", h.total() - removed);
+                out.addProperty("removed", removed);
+                out.addProperty("batches", h.batchCount());
+                out.addProperty("phase", "RECEIVING");
+                out.addProperty("done", false);
+                out.addProperty("archiveEnabled", Json.bool(adm, "archiveEnabled", true));
+                future.complete(out);
+            } catch (RuntimeException ex) {
+                if (!sent) session.draft.pending = null;
+                JsonObject out = error("提交中断 " + ex.getMessage());
+                out.addProperty("commitId", h.commitId());
+                out.addProperty("code", sent ? "UNKNOWN" : "NOT_SENT");
+                future.complete(out);
             }
-            sendCommitBatches(session, held, changes, current, args, future);
-        }));
+        });
+        sendQuery("submit_admission", request, admission);
     }
 
-    /** 真正把增量方块分批发给服务端（已通过准入）。发完更新本地「已提交」基线。 */
-    private void sendCommitBatches(Session session, HeldItem held, List<VoxelWorld.Voxel> changes,
-                                   Map<Long, VoxelWorld.Voxel> current, JsonObject args,
-                                   CompletableFuture<JsonObject> future) {
-        int total = changes.size();
-        int removed = 0;
-        for (VoxelWorld.Voxel voxel : changes) {
-            if ("minecraft:air".equals(voxel.fullState())) {
-                removed++;
-            }
+    private static void sendBatches(Draft.Pending pending, JsonArray missing) {
+        var h = pending.header();
+        String header = Json.GSON.toJson(h);
+        if (header.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096) {
+            throw new IllegalArgumentException("提交说明过长");
         }
-        String dimension = dimension();
-        String summary = Json.str(args, "summary", "");
-        int sent = 0;
-        int batches = 0;
-        int payloadBytes = 0;
-        for (int start = 0; start < total; start += BATCH_BLOCKS) {
-            int end = Math.min(total, start + BATCH_BLOCKS);
-            JsonObject payload = new JsonObject();
-            payload.addProperty("regionId", session.regionId);
-            if (start == 0) {
-                payload.add("bounds", Json.GSON.toJsonTree(session.bounds.toArray()));
-                if (!summary.isBlank()) {
-                    payload.addProperty("summary", summary);
+        Set<Integer> requested = new HashSet<>();
+        if (missing != null) for (var item : missing) requested.add(item.getAsInt());
+        for (var batch : pending.batches()) {
+            if (missing != null && !requested.contains(batch.batchIndex())) continue;
+            PacketDistributor.sendToServer(new ModPackets.C2SCommit(h.taskId(), h.commitId(), header,
+                    Json.GSON.toJson(batch)));
+        }
+    }
+
+    private void resendMissing(JsonObject args, CompletableFuture<JsonObject> future) {
+        String task = targetTask(args);
+        Session session = task == null ? null : sessions.get(task);
+        Draft.Pending pending = session == null ? null : session.draft.pending;
+        if (pending == null || session.draft.frozen || !pending.header().commitId().equals(Json.str(args, "commitId", ""))) {
+            future.complete(error("没有匹配的在途事务"));
+            return;
+        }
+        CompletableFuture<JsonObject> status = new CompletableFuture<>();
+        status.whenComplete((out, err) -> {
+            try {
+                if (err != null || out == null) throw new IllegalStateException("无法查询事务");
+                if (!out.has("error") && pending == session.draft.pending && task.equals(targetTask(args))
+                        && pending.header().commitId().equals(Json.str(out, "commitId", ""))
+                        && "RECEIVING".equals(Json.str(out, "phase", "")) && out.has("missingBatches")) {
+                    sendBatches(pending, out.getAsJsonArray("missingBatches"));
+                    out.addProperty("resent", out.getAsJsonArray("missingBatches").size());
                 }
-            }
-            JsonArray blocks = new JsonArray();
-            for (int i = start; i < end; i++) {
-                VoxelWorld.Voxel voxel = changes.get(i);
-                JsonArray one = new JsonArray();
-                one.add(voxel.x());
-                one.add(voxel.y());
-                one.add(voxel.z());
-                one.add(voxel.fullState());
-                blocks.add(one);
-            }
-            payload.add("blocks", blocks);
-            String json = Json.GSON.toJson(payload);
-            payloadBytes += json.length();
-            batches++;
-            PacketDistributor.sendToServer(new ModPackets.C2SCommit(
-                    held.taskId(), dimension, json, end >= total));
-            sent += end - start;
-        }
-        session.lastSubmitted.clear();
-        session.lastSubmitted.putAll(current);
-        session.blocksAtLastSubmit = current.size();
-        session.submittedRevision = session.revision;
-        session.submitCount++;
-        logLine(held.taskId(), "增量提交 " + sent + " 格（新增/修改 " + (total - removed)
-                + "，删除 " + removed + "；" + batches + " 包，约 "
-                + Math.max(1, payloadBytes / 1024) + " KB）"
-                + (summary.isBlank() ? "" : "：" + summary));
-        JsonObject out = new JsonObject();
-        out.addProperty("submitted", sent);
-        out.addProperty("changed", total - removed);
-        out.addProperty("removed", removed);
-        out.addProperty("localBlocks", current.size());
-        out.addProperty("batches", batches);
-        out.addProperty("payloadKb", Math.max(1, payloadBytes / 1024));
-        out.addProperty("note", "只提交了相对上次提交的变化（删除以 minecraft:air 传播）；服务端先写 WAL 再分 tick 落世界。"
-                + "用 get_build_status 轮询 done=true（已 fsync 落盘）后才算真正提交成功");
-        future.complete(out);
+                future.complete(out);
+            } catch (Exception ex) { future.complete(error(ex.toString())); }
+        });
+        sendQuery("get_build_status", args, status);
     }
 
     // ------------------------------------------------------------------
@@ -2563,14 +2275,9 @@ public final class ClientBuildHost {
         if (mc.level == null) {
             return Integer.MIN_VALUE;
         }
-        int max = Math.min(319, mc.level.getMaxBuildHeight() - 1);
-        int min = mc.level.getMinBuildHeight() + 1;
-        for (int y = max; y >= min; y--) {
-            if (!mc.level.getBlockState(new BlockPos(x, y, z)).isAir()) {
-                return y;
-            }
-        }
-        return Integer.MIN_VALUE;
+        if (!mc.level.isLoaded(new BlockPos(x, mc.level.getMinBuildHeight(), z))) return Integer.MIN_VALUE;
+        int y = mc.level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1;
+        return y < mc.level.getMinBuildHeight() ? Integer.MIN_VALUE : y;
     }
 
     private static String dimension() {
@@ -2641,16 +2348,24 @@ public final class ClientBuildHost {
         final List<String> captures = new ArrayList<>();
         /** 参数化意图日志：build_component 逐次追加，落盘后可幂等重放（事务层）。 */
         final List<baocup.builder.agent.component.Components.Intent> intents = new ArrayList<>();
-        /** 上次提交时的体素快照：只发增量，并把本地删掉的格子转成 air 发给服务端。 */
-        final Map<Long, VoxelWorld.Voxel> lastSubmitted = new java.util.HashMap<>();
-        int blocksAtLastSubmit;
-        int submitCount;
-        /** 本地改动版本号：只删方块时净增量可能为 0，靠它才能识别「有未提交改动」。 */
-        int revision;
-        int submittedRevision;
+        String intentProblem = "";
+        final Draft draft;
+        final String worldId, projectId, permissionVersion, dimension;
+
+        boolean matches(ClientState state) {
+            return worldId.equals(state.worldId) && projectId.equals(state.projectId)
+                    && regionId.equals(state.activeRegionId) && permissionVersion.equals(state.permissionVersion)
+                    && dimension.equals(state.dimension) && state.activeBounds() != null
+                    && sameBounds(bounds.toArray(), state.activeBounds().toArray());
+        }
 
         Session(String taskId, String regionId, Bounds bounds, ClientState state) {
             this.taskId = taskId;
+            this.worldId = state == null ? "" : state.worldId;
+            this.projectId = state == null ? "" : state.projectId;
+            this.permissionVersion = state == null ? "" : state.permissionVersion;
+            this.dimension = state == null ? dimension() : state.dimension;
+            this.draft = new Draft(state == null ? 0 : state.version);
             this.regionId = regionId;
             this.bounds = bounds.copy();
             this.forbiddenSignature = state == null ? 1 : ClientBuildHost.forbiddenSignature(state);
@@ -2670,6 +2385,7 @@ public final class ClientBuildHost {
             }
             this.forbiddenZones = List.copyOf(forbidden);
             this.world = new VoxelWorld(bounds, minY, maxY, forbidden);
+            this.world.capacity(BuilderConfig.maxLocalVoxelsPerAgent());
             this.executor = new ToolExecutor(taskId, bounds, world, captureDir(taskId + "/" + regionId), 0);
         }
 

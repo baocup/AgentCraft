@@ -114,4 +114,12 @@ public final class Json {
         }
         return o;
     }
+
+    /** Minecraft 整数坐标不能用 getAsInt 静默取整或溢出回绕。 */
+    public static int exactInteger(com.google.gson.JsonElement value) {
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber())
+            throw new IllegalArgumentException("必须是整数");
+        try { return value.getAsBigDecimal().intValueExact(); }
+        catch (ArithmeticException | NumberFormatException ex) { throw new IllegalArgumentException("整数超出范围或有小数"); }
+    }
 }
